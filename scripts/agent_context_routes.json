@@ -1,0 +1,87 @@
+[
+  {
+    "paths": [
+      "src/stages/scanner.py"
+    ],
+    "sources": [
+      {
+        "file": "docs/ARCHITECTURE.md",
+        "heading": "Agent guidance: metadata changes"
+      },
+      {
+        "file": "docs/ARCHITECTURE.md",
+        "heading": "Metadata Contract"
+      }
+    ]
+  },
+  {
+    "paths": [
+      "config/settings.yaml",
+      "src/core/config*.py"
+    ],
+    "sources": [
+      {
+        "file": "docs/ARCHITECTURE.md",
+        "heading": "Agent guidance: configuration changes"
+      },
+      {
+        "file": "docs/ARCHITECTURE.md",
+        "heading": "18. Configuration Contract"
+      }
+    ]
+  },
+  {
+    "paths": [
+      "tests/**/*.py",
+      "tests/*.py"
+    ],
+    "sources": [
+      {
+        "file": "docs/TESTING.md"
+      }
+    ]
+  },
+  {
+    "paths": [
+      "src/stages/timeline.py",
+      "src/stages/renderer.py",
+      "src/hardware/*.py"
+    ],
+    "sources": [
+      {
+        "file": "docs/ARCHITECTURE.md",
+        "heading": "Agent guidance: ADR boundaries"
+      },
+      {
+        "file": "docs/TESTING.md",
+        "heading": "Behavioral verification requirement"
+      }
+    ]
+  },
+  {
+    "paths": [
+      "docs/*.md"
+    ],
+    "sources": [
+      {
+        "file": "docs/ARCHITECTURE.md",
+        "heading": "Agent guidance: documentation maintenance"
+      }
+    ]
+  },
+  {
+    "paths": [
+      "docs/PROGRESS.md"
+    ],
+    "sources": [
+      {
+        "file": "docs/PROGRESS.md",
+        "heading": "当前目标"
+      },
+      {
+        "file": "docs/PROGRESS.md",
+        "heading": "下一步动作"
+      }
+    ]
+  }
+]

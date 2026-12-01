@@ -14,13 +14,18 @@ import argparse
 import csv
 import os
 import logging
+import math
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.stages.detector import MotionDetector
-from src.algorithms.segment import build_segments
+from src.algorithms.segment import finalize_analysis_segments
+from src.algorithms.yolo_verifier import YoloVerifier
+from src.core.config import uses_software_pipeline
+from src.core.identity import parse_filename, ts_to_unix
+from src.core.profiles import resolve_camera_config
 from src.hardware.autotune import apply_auto_tune
 from src.hardware.ffmpeg import get_duration, run_ffmpeg
 from src.core.utils import load_config
@@ -49,7 +54,9 @@ def main():
     parser.add_argument("filepath", type=str, help="Path to MP4 file to analyze")
     parser.add_argument("--extract-frames", action="store_true", help="Extract PNG frames at transition boundaries")
     parser.add_argument("--csv", action="store_true", help="Write per-frame labels to CSV")
-    parser.add_argument("--gpu", type=str, default="cuda", choices=["cuda", "qsv", "cpu"], help="Decode/YOLO backend")
+    parser.add_argument("--gpu", type=str, choices=["cuda", "qsv", "cpu"], help="Decode backend (default: configured software policy or CUDA)")
+    parser.add_argument("--start-offset", type=float, help="Seconds since local midnight (for renamed clips)")
+    parser.add_argument("--cam-index", type=int, help="Registered camera index for numeric profile overrides")
     parser.add_argument("--open-dir", action="store_true", help="Open output directory in Explorer")
     parser.add_argument("--outdir", type=str, default=None, help="Output directory (default: ./inspect_out)")
     args = parser.parse_args()
@@ -64,13 +71,27 @@ def main():
 
     config = load_config(reload=True, prepare=apply_auto_tune)
 
+    if config.get("cameras"):
+        config = resolve_camera_config(config, filepath=str(filepath.absolute()), cam_index=args.cam_index)
+    offset = args.start_offset
+    if offset is None:
+        source = parse_filename(filepath.name)
+        offset = source["start_ts"] - ts_to_unix(source["date"] + "000000") if source else 0.0
+        if not source:
+            print("Capture time unknown; assuming midnight. Use --start-offset for day/night classification.")
+    if not math.isfinite(offset) or offset < 0:
+        parser.error("--start-offset must be finite and nonnegative")
+    print(f"Source offset from local midnight: {offset:.1f}s")
     file_dur = get_duration(str(filepath))
     print(f"Analyzing: {filepath.name}")
+    if not file_dur:
+        raise SystemExit("Could not determine source duration")
     print(f"Duration: {file_dur:.1f}s")
     print()
 
-    detector = MotionDetector(config, decode_gpu=args.gpu)
-    labels, yolo_buffer = detector.analyze(str(filepath), start_offset=0.0, file_duration=file_dur)
+    gpu = args.gpu or ("cpu" if uses_software_pipeline(config) else "cuda")
+    detector = MotionDetector(config, decode_gpu=gpu)
+    labels, yolo_buffer = detector.analyze(str(filepath), start_offset=offset, file_duration=file_dur)
 
     if not labels:
         print("ERROR: no frames analyzed")
@@ -84,58 +105,26 @@ def main():
     print(f"Static frames:  {total_frames - motion_frames} ({100 * (total_frames - motion_frames) / total_frames:.1f}%)")
     print()
 
-    # Build segments to see the final output (Before YOLO)
-    seg_cfg = config.get("segment", {})
-    from src.algorithms.segment import _filter_short
-    
-    segments_raw = build_segments(
-        labels,
-        str(filepath),
-        min_motion_dur=seg_cfg.get("min_motion_duration", 2.0),
-        min_static_dur=seg_cfg.get("min_static_duration", 30.0),
-        file_offset=0.0,
-        apply_smoothing=False, # 延迟到 yolo 后再平滑
-    )
-    
-    segments_no_yolo = _filter_short(
-        [s for s in segments_raw], # copy
-        seg_cfg.get("min_motion_duration", 2.0),
-        seg_cfg.get("min_static_duration", 30.0),
-        seg_cfg.get("gap_tolerance", 0.5)
-    )
-    
-    print("--- 1. Segments (WITHOUT YOLO, Pure Frame Diff) ---")
-    print(f"Count: {len(segments_no_yolo)}")
-    print(f"{'Start':>10s} {'End':>10s} {'Dur':>8s} {'State':>10s}")
-    for s in segments_no_yolo:
-        print(f"{s.start_time:>9.1f}s {s.end_time:>9.1f}s {s.end_time - s.start_time:>7.1f}s {s.state:>10s}")
-    print()
-    
-    # Run YOLO Verifier
-    from src.algorithms.yolo_verifier import YoloVerifier
-    yolo_verifier = YoloVerifier(config)
-    segments_yolo = yolo_verifier.verify(
-        str(filepath),
-        segments_raw,
-        gpu=args.gpu,
-        frames_buffer=yolo_buffer,
-        analysis_fps=detector.fps,
-    )
-    
-    # Apply filtering now
-    segments_yolo_filtered = _filter_short(
-        segments_yolo,
-        seg_cfg.get("min_motion_duration", 2.0),
-        seg_cfg.get("min_static_duration", 30.0),
-        seg_cfg.get("gap_tolerance", 0.5)
-    )
+    def print_stage(title, segments):
+        print(f"--- {title} ({len(segments)} segments, file-relative seconds) ---")
+        for segment in segments:
+            print(f"{segment.start_time-offset:9.2f}s {segment.end_time-offset:9.2f}s {segment.state}")
 
-    print("--- 2. Segments (WITH YOLO Verification) ---")
-    print(f"Count: {len(segments_yolo_filtered)}")
-    print(f"{'Start':>10s} {'End':>10s} {'Dur':>8s} {'State':>10s}")
-    for s in segments_yolo_filtered:
-        print(f"{s.start_time:>9.1f}s {s.end_time:>9.1f}s {s.end_time - s.start_time:>7.1f}s {s.state:>10s}")
-    print()
+    verifier = None
+    yolo = config.get("yolo", {})
+    if yolo.get("enabled", False) and yolo.get("streaming_verify", True):
+        device = "cpu" if gpu == "cpu" and uses_software_pipeline(config) else None
+        try:
+            verifier = YoloVerifier(config, device=device)
+        except Exception as exc:
+            logging.getLogger("homevlog").warning("YOLO initialization failed; retaining unverified motion: %s", exc)
+    effective_fps = detector.last_perf.get("effective_fps") or detector.fps
+    segments_final, _, _ = finalize_analysis_segments(
+        labels, str(filepath), config, start_offset=offset, effective_fps=effective_fps,
+        effective_gpu=detector.decode_gpu, yolo_verifier=verifier, yolo_buffer=yolo_buffer,
+        show_stage=print_stage,
+    )
+    print_stage("Final detailed-analysis segments", segments_final)
 
     # Detect transition points (state changes in RAW labels, before smoothing)
     transitions = []
@@ -144,7 +133,7 @@ def main():
             direction = "MOTION_START" if labels[i]["is_motion"] else "MOTION_END"
             transitions.append({
                 "index": i,
-                "time": labels[i]["time"],
+                "time": labels[i]["time"] - offset,
                 "direction": direction,
             })
 
@@ -159,7 +148,7 @@ def main():
             writer = csv.writer(f)
             writer.writerow(["frame_index", "time_sec", "is_motion", "formatted_time"])
             for i, label in enumerate(labels):
-                t = label["time"]
+                t = label["time"] - offset
                 mm = int(t // 60)
                 ss = t % 60
                 writer.writerow([i, f"{t:.2f}", int(bool(label["is_motion"])), f"{mm}:{ss:05.2f}"])
@@ -173,9 +162,8 @@ def main():
         # Extract transition boundary frames (last static + first motion, and vice versa)
         for t in transitions[:40]:  # cap at 40 transitions
             t_sec = t["time"]
-            frame_interval = 1.0 / detector.fps
             # Frame just before transition
-            t_before = max(t_sec - frame_interval, 0)
+            t_before = max(labels[t["index"] - 1]["time"] - offset, 0)
             label_before = "static" if t["direction"] == "MOTION_START" else "motion"
             fn_before = frame_dir / f"T{t['index']:04d}_{t_before:.1f}s_{label_before}_before.png"
             if not fn_before.exists():
@@ -187,10 +175,10 @@ def main():
                 extract_frame(str(filepath), t_sec, fn_after)
 
         # Extract random samples from long DYNAMIC and STATIC segments
-        for i, s in enumerate(segments_yolo_filtered):
+        for i, s in enumerate(segments_final):
             dur = s.end_time - s.start_time
             if dur > 10:  # only for segments > 10s
-                mid = (s.start_time + s.end_time) / 2
+                mid = (s.start_time + s.end_time) / 2 - offset
                 tag = s.state.lower()
                 fn = frame_dir / f"seg{i:02d}_{tag}_{mid:.1f}s.png"
                 if not fn.exists():

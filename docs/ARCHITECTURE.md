@@ -145,11 +145,11 @@ flowchart TD
 
 系统严格遵循 4 层单向无环依赖架构，彻底杜绝下层向上层逆向依赖，并已移除 `src/*.py` 根目录下的历史向后兼容门面（Shims）：
 
-- **CLI / Entrypoint**: `main.py`（系统入口、参数解析与启动诊断）
+- **CLI / UI (`main.py`, `src/ui/`)**: 系统入口、参数解析、仪表盘与启动诊断（`cli.py`, `dashboard.py`, `doctor.py`）
 - **Stages Layer (`src/stages/`)**: 业务流程编排（`scanner.py`, `prescreen.py`, `detector.py`, `timeline.py`, `renderer.py`, `companion.py`, `delivery_recovery.py`, `pipeline_types.py`）
 - **Algorithms Layer (`src/algorithms/`)**: 纯算法无状态实现（`filters.py`, `motion_trace.py`, `segment.py`, `yolo_verifier.py`, `audio_features.py`）
 - **Hardware Layer (`src/hardware/`)**: 硬件资源与子进程管理（`ffmpeg.py`, `frame_pool.py`, `monitor.py`, `render_cache.py`, `scheduler.py`, `autotune.py`, `lifecycle.py`）
-- **Core Layer (`src/core/`)**: 核心基础库与单一事实源（`database.py`, `config.py`, `identity.py`, `profiles.py`, `replay_evidence.py`, `replay_journal.py`, `utils.py`, `process_lock.py`）
+- **Core Layer (`src/core/`)**: 核心基础库与单一事实源（`database.py`, `config.py`, `identity.py`, `profiles.py`, `replay_evidence.py`, `replay_journal.py`, `run_observation.py`, `utils.py`, `process_lock.py`）
 
 流水线主协调器 `src/pipeline.py` 位于顶层，直接协调上述模块，层间依赖遵循严格自顶向下调用契约。
 
@@ -190,6 +190,8 @@ SQLite 运行于 WAL 模式，并配置连接与锁等待策略以支持多 Work
 ### Metadata Contract
 
 Scanner 只负责低成本文件发现与可直接从路径或文件系统获得的信息。
+
+同路径重复登记可以跳过。数据库写入故障中止本轮扫描，已提交的切片在下次扫描时复用。目录日志记录首条目等待、累计枚举等待和整目录耗时，后者包含逐文件处理。
 
 `src/stages/scanner.py` 不负责昂贵的媒体探测。
 
@@ -339,13 +341,15 @@ Prescreen 使用空间能量分布而不仅是全局平均差分判断运动。
    - 对触发视觉或音频唤醒的关键帧区间扩展安全时域边距（默认 `3.0s` padding），并对超长文件（`> 1200s`）将间隔 $\le 45.0\text{s}$（中短文件 $\le 12.0\text{s}$）的相邻窗口合并，减少 SMB 重复打开与硬件解码器上下文创建次数；
    - 仅对合并后的活跃窗口通过 FFmpeg 精确 Seek（`-ss start -to end`）解码并提取内存候选帧送入 `MotionTrace` 与 YOLO 验证，未唤醒空隙自动插值闭合为 `STATIC` 或 `NIGHT_STATIONARY`。
 5. **Fallback Safeguards & Audio Reuse (保底退化与音频复用)**：
-   - 对 `> 600s` 长切片按时长比例扩展离散窗口上限（`iframe_max_isolated_windows`），当活跃窗口占比超过 `iframe_fallback_active_ratio`（`0.45`）或离散窗口数超限时，平滑退化为单次完整文件解码，并通过 `_predecoded_audio` 直接复用 Tier 1 已解码的音频流，杜绝二次音频解码。
+   - 长片按帧序号配对灰度图像与 PTS，逐帧计算运动记录。帧或时间戳缺失、多出或错位时，放弃本次粗扫并回退全解码。
+   - 粗扫失败、活跃窗口占比超过 `iframe_fallback_active_ratio` 或离散窗口过多时，视频回退复用同一源已取得的音频。音频读者终态未确认时中止处理。
+   - 分析性能记录中的 `coarse_scan_s` 从请求设备租约计至粗扫返回，包含准入和清理；`coarse_scan_reason`、`coarse_scan_returncode` 和 `coarse_scan_watchdog_fired` 区分退出原因、子进程状态和超时器触发。
 
 ---
 
 # 6. Analysis Architecture
 
-需要进一步判断的素材进入 Analysis Pipeline。
+需要进一步判断的素材进入 Analysis Pipeline。开启 `render.local_staging_enabled` 时，分析入口可将源切片顺序暂存至 `temp/staging/`（带引用计数与 8 GiB 有界 LRU 淘汰）供分析视频/音频、Tier-1/2 窗口与后续批次渲染复用，原始源路径仍作为元数据、指纹与日志身份；并发音频读流通过共享 `cancel_event` 与托管 FFmpeg 生命周期对齐退出（[ADR0094](DECISIONS.md)）。
 
 核心数据路径为：
 
@@ -404,9 +408,9 @@ scanner 写入的文件名跨度只是名义时长。只有实际打开媒体容
 3. 批量送入 YOLO；
 4. 不通过中间临时图片文件交换。
 
-验证遍历动态候选区间内全部已缓存采样帧，不再对整个长区间另抽 8 帧。每个局部证据窗口至多包含 8 个缓存候选，按相邻帧时间中点切分，推理 microbatch 仍受 `yolo.batch_size` 限制；总缓存仍受解码器帧数/字节预算约束。这不代表逐帧检测，长文件的降采样间隔仍有盲区。失败、模型不可用或证据不足的动态片段在短段平滑和活动细化后保留保守常速及审核标记（ADR 0030）。
+验证遍历动态候选区间内全部已缓存采样帧，不再对整个长区间另抽 8 帧。每个局部证据窗口至多包含 8 个缓存候选，按相邻帧时间中点切分，推理 microbatch 仍受 `yolo.batch_size` 限制；总缓存仍受解码器帧数/字节预算约束。这不代表逐帧检测，长文件的降采样间隔仍有盲区。失败、模型不可用或证据不足的动态片段在短段平滑和活动细化后保留保守常速（ADR 0030）。
 
-在流式分析 Worker（`src/pipeline.py`）中，当 `detector.analyze_file(..., defer_post=True)` 完成当前文件 $N$ 的视频/音频解码与运动轨迹收集后，会将返回的两阶段回调（`build_segments` $\to$ `yolo_verifier.verify` $\to$ `refine_activity_segments` $\to$ 数据库写入 $\to$ 渲染入队）提交至该 Worker 专属的单线程后台执行器（`ThreadPoolExecutor(max_workers=1)`），主线程随即领取文件 $N+1$ 启动硬件解码，实现 NVDEC/QSV 硬件解码与 CUDA Tensor Core YOLO 推理的跨文件流水线重叠（ADR0085）。
+在流式分析 Worker（`src/pipeline.py`）中，当 `_execute_analysis_task(..., defer_post=True)` 完成当前文件 $N$ 的视频/音频解码与运动轨迹收集后，会将返回的两阶段回调（`finalize_analysis_segments` $\to$ 数据库写入 $\to$ 渲染入队）提交至该 Worker 专属的单线程后台执行器（`ThreadPoolExecutor(max_workers=1)`），主线程随即领取文件 $N+1$ 启动硬件解码，实现 NVDEC/QSV 硬件解码与 CUDA Tensor Core YOLO 推理的跨文件流水线重叠（ADR0085）。
 
 ---
 
@@ -653,10 +657,6 @@ kill_all()
 
 ADR0060补齐四个媒体入口的创建/注册窗口：run_ffmpeg、detector、prescreen及renderer统一通过Registry.start。真实Windows启动复用OwnedProcessJob.create_process的PROC_THREAD_ATTRIBUTE_JOB_LIST，内核创建时建立归属，Registry只接收同一个Job；直接register已有外部Popen仍保留ADR0059范围。_OwnedFFmpegPopen仅替换CPython私有Windows创建钩子，复用其管道/communicate/wait/poll/kill；该签名须在Python升级时重新验收。媒体调用要求shell=False/close_fds=True，仅显式标准句柄白名单可继承，不全局修改_winapi或为主进程分配Job。创建/登记失败须尝试停止并核对；确认后清理，未知时由ADR0067携回实际proc/key，保留原Job/租约及追踪。非Windows及注入替身保持对应启动路径；不认证真实SMB硬终止或物理断电。
 
-工作台帧图/短WebP预览复用run_ffmpeg及disk准入（ADR0057）。可选io_timeout约束一次I/O准入，默认调用仍用既有重试；预览最多等3秒许可，命令执行维持10/15秒超时。取消或非成功结果不得发布缓存候选。该准入/执行预算不覆盖调用前的源身份stat/resolve，不提供SMB内核硬截止保证。
-
-工作台预览的前后身份读取使用inspect_source_identity_owned（ADR0058）：stat/resolve只在已有拥有读者内执行；本地恢复目录记录PID/创建身份，落盘后才开放源I/O，未确认退场时拒绝下一查询并隔离当前进程的disk许可。等待预算3秒包括目录认领、I/O准入与响应，退出清理另计；不由此认证整个请求、FFmpeg系统调用或其他NAS路径的硬截止。
-
 ---
 
 # 10. Timeline Architecture
@@ -858,7 +858,7 @@ QSV
 
 `nv_retry_queue` 仅由 NV worker 消费：NV 批次失败至多重试一次，异构模式的 QSV 失败批次可转交 NV。`qsv_only` 模式没有 NV worker，失败必须记录为批次终态，不得放入该队列，以免阻塞收尾。
 
-明确的外部中断（Windows `STATUS_CONTROL_C_EXIT` 的有符号/无符号退出码，或 FFmpeg 收到 SIGINT）由渲染器抛出 `RenderInterrupted`，在清理本批临时输出并释放租约后向调用方传播。主流水线设置 abort/stop 并通过现有进程注册表终止受管进程，保留有效批次；收尾后向主线程传播取消，记录 cancelled 遥测并以 130 退出，不执行 EDL 备用路径、硬件重试或最终交付。审核重渲染只将本任务设为 CANCELLED。普通编码异常保持既有有限重试，不根据 stderr 非空或 stop_event 推断中断者身份（ADR 0037）。
+明确的外部中断（Windows `STATUS_CONTROL_C_EXIT` 的有符号/无符号退出码，或 FFmpeg 收到 SIGINT）由渲染器抛出 `RenderInterrupted`，在清理本批临时输出并释放租约后向调用方传播。主流水线设置 abort/stop 并通过现有进程注册表终止受管进程，保留有效批次；收尾后向主线程传播取消，记录 cancelled 遥测并以 130 退出，不执行 EDL 备用路径、硬件重试或最终交付。普通编码异常保持既有有限重试，不根据 stderr 非空或 stop_event 推断中断者身份（ADR 0037）。
 
 队列中的 sentinel 只承担 Worker 唤醒或状态传播用途。
 
@@ -946,13 +946,13 @@ produced batches ∪ terminal batches
 - **打开失败回退**：仅独立校验容器的打开失败允许使用初始已打开容器重新串行验证全部接缝；回退前后文件身份必须一致。接缝解码、PTS 或连续性失败不回退为成功，容差不变。
 - **交付契约**：渲染产物必须有音轨，视频/音频时长与 display plan 在最多两个输出帧周期（上限 0.5s）内一致。可打开容器不等于可提交产物。
 
-最终拼接无论成功、失败或取消均记录 `final_concat`，包含状态、失败阶段及已发生的分项耗时。首次失败诊断保存于输出目录 `.concat_failures/<成片名>/`，保留拼接清单、截断至 64 KiB 的 stderr 和结构化报告；媒体总量上限 16 GiB、报告目录上限 32 个，每个成片仅保留首次失败，不覆盖旧证据。诊断达到预算后仍正常报错并保留输入批次；不自动清除既有诊断。该预算属于当前单进程流水线，不新增跨进程任务认领。
+最终拼接无论成功、失败或取消均记录 `final_concat`，包含状态、失败阶段及已发生的分项耗时。多批单文件渲染模式下，流水线可在后台随队首已验收批次顺序预编码连续 AAC 音轨，供 `final_concat` 执行纯流复制封装（`-c:v copy -c:a copy +faststart`）并通过同样的 `valid_video` 全接缝校验；若预编码缺失、失配或验证失败则自动回退全量音频重编（[ADR0094](DECISIONS.md)）。首次失败诊断保存于输出目录 `.concat_failures/<成片名>/`，保留拼接清单、截断至 64 KiB 的 stderr 和结构化报告；媒体总量上限 16 GiB、报告目录上限 32 个，每个成片仅保留首次失败，不覆盖旧证据。诊断达到预算后仍正常报错并保留输入批次；不自动清除既有诊断。该预算属于当前单进程流水线，不新增跨进程任务认领。
 
 批次在首次发布和恢复时核对共享展示计划的精确视频帧数。恢复会校验原硬件路径的指纹与媒体身份，支持异构 worker 领取同一批次。短于一个输出帧的活跃尾段使用连续视频输入。详见 ADR0091。
 
 最终完成标记是一个提交边界：验证过的批次生成 `.pending.mp4`，候选字幕/元数据完成后才替换交付资产。`promote_vlog_assets()` 在原输出目录保留上一份视频、字幕、元数据及 manifest，调用方提交新 manifest 与成功状态后才移除备份。正常异常/取消恢复旧资产；回滚失败或进程骤停遗留的 `.delivery_backup_*/` 保留，`recovery.json` 标识原路径。新包另保存PREPARED/COMMITTED/RECOVERED事务身份并在认领下恢复（ADR0053），旧无事务身份包需显式检查。文件各自原子替换，不宣称跨文件原子性或物理断电保证。
 
-主流水线只有 manifest 和数据库完成记录均成功才返回成功；实际数据库写入错误向上传播，关闭数据库时保留既有安全退出行为。审核重渲染使用相同资产提交边界，成功状态只属于审核任务，不改主交付记录。有效批次在完整提交前始终保留；`render.cleanup_batches_on_success` 在 `config/settings.yaml` 生产默认开启（`true`），仅清理本次批次及清单；若配置设为 `false` 则保留有效批次供调试与恢复。
+主流水线只有 manifest 和数据库完成记录均成功才返回成功；实际数据库写入错误向上传播，关闭数据库时保留既有安全退出行为。有效批次在完整提交前始终保留；`render.cleanup_batches_on_success` 在 `config/settings.yaml` 生产默认开启（`true`），仅清理本次批次及清单；若配置设为 `false` 则保留有效批次供调试与恢复。
 
 `COMPLETED` 代表历史成功交付，普通运行在配置指纹失效处理前直接跳过，不依赖产物仍在本地。发现待处理素材时提示；显式 `--force-render` 才绕过完成记录。重析包含已交付日期时也必须显式传入该参数，否则在重置前拒绝。未完成任务的恢复仍校验媒体与 manifest；备份移走产物后须保留 `data/vlog.db`（ADR 0028）。仅分析按源任务终态返回结果并保存遥测，不写交付完成记录。
 
@@ -1199,7 +1199,7 @@ HomeVlog 的性能调优与资源限额锚定在标准生产硬件拓扑：
 
 ### Persistence
 
-- 数据库 Schema 是否严格保持 9 字段且外键级联有效？
+- `segments` 表是否严格保持 9 字段且外键级联有效？
 - Config 与代码是否存在失配？
 - 是否引入只存在于运行时内存中的关键跨会话状态？
 
@@ -1230,3 +1230,51 @@ docs/TESTING.md
 ```
 
 测试策略、验证命令、硬件测试规范与质量验收基线。
+
+# Agent guidance: metadata changes
+
+### Metadata
+
+`src/stages/scanner.py` must remain lightweight.
+
+Do not introduce blocking per-file media probing during directory scanning.
+
+Media metadata should be resolved lazily through the existing analysis pipeline and persisted.
+
+# Agent guidance: configuration changes
+
+### Configuration
+
+Every user-facing key in `config/settings.yaml` must have real runtime semantics.
+
+Do not add configuration without wiring its behavior.
+
+Do not leave obsolete or unused configuration keys behind.
+
+# Agent guidance: ADR boundaries
+
+Create or update an ADR when changing:
+
+- architectural boundaries;
+- cross-stage data contracts;
+- concurrency or resource semantics;
+- persistence semantics;
+- pipeline behavior;
+- timeline semantics;
+- hardware scheduling model;
+- recovery or resumability semantics.
+
+Do not use ADRs for routine implementation details or parameter tuning.
+
+# Agent guidance: documentation maintenance
+
+Documentation should be concise, factual, and maintained as persistent engineering context.
+
+Avoid:
+
+- duplicate architecture descriptions;
+- temporary investigation reports in `docs/`;
+- narrative development diaries;
+- stale configuration documentation;
+- implementation details duplicated across multiple files;
+- benchmark numbers copied into architecture documentation.

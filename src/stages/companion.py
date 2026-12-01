@@ -248,12 +248,12 @@ def cleanup_delivery_candidate(candidate: Path) -> None:
 def build_batch_summary_item(db, date, cam_index, output_dir, config, wall_s, status, *, skip_render=False):
     """Report this run's work without attributing historical assets to it."""
     from src.stages.scanner import resolve_camera_ui_name, resolve_output_filename
-    rows = db.get_all_file_tasks_for_date(date, cam_index)
-    sample = rows[0]["filepath"] if rows else None
+    totals = db.source_totals(date, cam_index)
+    sample = db.first_source_path(date, cam_index)
     camera = resolve_camera_ui_name(str(Path(sample).parent) if sample else "", cam_index=cam_index, config=config)
     item = {
-        "date": date, "cam_index": cam_index, "cam_name": camera, "total_files": len(rows),
-        "input_duration_s": sum(float(r.get("file_duration") or 0) for r in rows),
+        "date": date, "cam_index": cam_index, "cam_name": camera, "total_files": totals["files"],
+        "input_duration_s": totals["duration"],
         "vlog_duration_s": 0.0, "output_size_mb": 0.0, "wall_clock_s": round(wall_s, 2),
         "condensation_ratio": 0.0, "speedup_x": 0.0, "status": status,
     }

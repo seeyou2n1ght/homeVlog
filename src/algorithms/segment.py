@@ -205,6 +205,58 @@ def build_segments(
     return res_segs
 
 
+def finalize_analysis_segments(
+    labels, filepath, config, *, start_offset, effective_fps, effective_gpu,
+    yolo_verifier, yolo_buffer, show_stage=None,
+):
+    """Classify detailed-analysis labels on the production day clock."""
+    seg_cfg = config.get("segment", {})
+    motion_absorb_threshold = float(seg_cfg.get("motion_absorb_energy_threshold", 12.0))
+    segments = build_segments(
+        labels,
+        filepath,
+        min_motion_dur=seg_cfg.get("min_motion_duration", 2.0),
+        min_static_dur=seg_cfg.get("min_static_duration", 8.0),
+        file_offset=start_offset,
+        gap_tolerance=seg_cfg.get("gap_tolerance", 1.5),
+        apply_smoothing=seg_cfg.get("apply_smoothing", False),
+        pre_roll=seg_cfg.get("pre_roll", 1.0),
+        post_roll=seg_cfg.get("post_roll", 1.5),
+        motion_absorb_energy_threshold=motion_absorb_threshold,
+    )
+
+    if show_stage:
+        show_stage("Before YOLO", segments)
+    yolo_before = len(segments)
+    yolo_telemetry = {}
+    if yolo_verifier:
+        yolo_device = "cpu" if effective_gpu == "cpu" else config.get("hardware", {}).get("device", "cpu")
+        # yolo_buffer 帧键以解码实际 effective_fps 为基准，禁止使用固定的 detector.fps
+        segments = yolo_verifier.verify(
+            filepath, segments, gpu=effective_gpu, device=yolo_device, frames_buffer=yolo_buffer, analysis_fps=effective_fps,
+            labels=labels,
+        )
+        yolo_telemetry = dict(getattr(yolo_verifier, "last_telemetry", {}) or {})
+        segments = _merge_same_state(segments, gap_tolerance=seg_cfg.get("gap_tolerance", 1.5))
+        if seg_cfg.get("apply_smoothing", True):
+            segments = _filter_short(
+                segments,
+                min_motion=seg_cfg.get("min_motion_duration", 2.0),
+                min_static=seg_cfg.get("min_static_duration", 8.0),
+                gap_tolerance=seg_cfg.get("gap_tolerance", 1.5),
+                motion_absorb_energy_threshold=motion_absorb_threshold,
+            )
+    if (yolo_verifier is None or not getattr(yolo_verifier, "enabled", True)) and config.get("yolo", {}).get("enabled", False):
+        for seg in segments:
+            if seg.is_dynamic:
+                seg.needs_review = True
+                seg.review_reason = "YOLO_UNAVAILABLE"
+    if show_stage:
+        show_stage("After YOLO / smoothing", segments)
+    segments = refine_activity_segments(segments, labels, config)
+    return segments, yolo_before, yolo_telemetry
+
+
 def refine_activity_segments(segments: list[Segment], labels: list[dict], config: dict) -> list[Segment]:
     """Locate 1x events before discarding per-frame evidence; never gate audio on YOLO.
 

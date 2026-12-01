@@ -51,16 +51,20 @@ def analyze_file(path: Path, top_n: int) -> None:
     )
 
     print("=" * 78)
-    print(f"📅 {date}  总耗时 {_fmt_s(wall)}", end="")
-    if headline:
+    status = (d.get("run_context") or {}).get("status")
+    delivered = status in ("completed", "delivered") or (status is None and bool(headline))
+    state_label = {"cancelled": "已取消", "failed": "失败", "analysis_completed": "仅分析完成"}.get(status, status)
+    if delivered:
+        print(f"📅 {date}  已交付  流水线耗时 {_fmt_s(wall)}")
+    else:
+        print(f"📅 {date}  {state_label or '完成状态未知'}  本次记录耗时 {_fmt_s(wall)}")
+    if delivered and headline:
         print(
-            f"  │  输入 {_fmt_s(headline.get('input_dur_s', 0))}"
+            f"   输入 {_fmt_s(headline.get('input_dur_s', 0))}"
             f"  │  倍速 {headline.get('speedup_x', '?')}x"
             f"  │  浓缩 {headline.get('condensation_x', '?')}x"
             f"  │  产出 {headline.get('output_size_mb', '?')} MB"
         )
-    else:
-        print("  │  (无 headline，旧格式)")
     gpu0 = mon.get("gpu0") or {}
     igpu = mon.get("igpu") or {}
     print(
@@ -80,7 +84,7 @@ def analyze_file(path: Path, top_n: int) -> None:
     # 累计工时与并发度
     total_worker_time = primary_worker_time(summary)
     concurrency_x = total_worker_time / max(wall, 0.1)
-    print(f"   ⏱ 工时汇总: 主阶段累计工时 {_fmt_s(total_worker_time)}  │  端到端壁钟 {_fmt_s(wall)}  │  主阶段工时/壁钟 {concurrency_x:.2f}x")
+    print(f"   ⏱ 工时汇总: 主阶段累计工时 {_fmt_s(total_worker_time)}  │  记录壁钟 {_fmt_s(wall)}  │  主阶段工时/壁钟 {concurrency_x:.2f}x")
     print("   口径: 仅累计 prescreen/analysis/render/final_concat；render_enc、render_stage 单列，不重复相加。比值不是硬件利用率。")
 
     # 分阶段统计 (注: 累计工时为各 Worker 并发总时长，由于多路并行，该和值大于端到端壁钟总耗时)

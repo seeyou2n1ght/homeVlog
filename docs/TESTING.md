@@ -23,4 +23,39 @@ uv run python -m pytest tests/ -v --durations=10
 | 渲染与恢复 | 软件 FFmpeg 像素、时钟、音频和接缝，失败及取消不标完成，交付回滚与骤停恢复 |
 | 合成端到端 | 多机位扫描、动静判定、软件渲染、伴生资产、遥测和重复运行复用 |
 
-合成素材用于验证流程合同。识别准确率、主观质量、真实 SMB 故障和全天硬件性能分别需要相应的实测证据。真实机先运行 `uv run python main.py --doctor`，全冷跑交付后运行 `uv run python scripts/verify_cold_run_audit.py <YYYYMMDD>` 核验成片包时钟、源区间与接缝连续性，再按 [BENCHMARK](BENCHMARK.md) 的负载和口径测量。架构决策见 [ADR0082](DECISIONS.md) 至 [ADR0087](DECISIONS.md)。
+合成素材用于验证流程合同。识别准确率、主观质量、真实 SMB 故障和全天硬件性能分别需要相应的实测证据。真实机先运行 `uv run python main.py --doctor`，全冷跑交付后运行 `uv run python scripts/verify_cold_run_audit.py <YYYYMMDD>` 核对交付时记录的包时钟上限与当前 MP4 身份，复核输出帧覆盖、流帧数和接缝连续性，再按 [BENCHMARK](BENCHMARK.md) 的负载和口径测量。架构决策见 [ADR0082](DECISIONS.md) 至 [ADR0094](DECISIONS.md)。
+
+## Repository verification entrypoints
+
+Repository-level verification:
+
+```bash
+uv run python -m pytest tests/
+```
+
+Compilation check:
+
+```bash
+uv run python -m compileall main.py src scripts
+```
+
+## Behavioral verification requirement
+
+Changes involving concurrency, FFmpeg, timeline semantics, resumability, persistence, or hardware scheduling require targeted behavioral verification defined in `docs/TESTING.md`.
+
+## Test organization
+
+Organize tests around stable subsystems or business behavior rather than individual bugs.
+
+Prefer extending existing suites for areas such as:
+
+- scanning and persistence;
+- analysis and detection;
+- timeline behavior;
+- rendering and FFmpeg;
+- hardware scheduling;
+- core algorithm regressions and synthetic E2E pipeline verification.
+
+Reusable fixtures, mock factories, and synthetic media helpers belong in shared test utilities such as `tests/conftest.py`.
+
+Do not create a dedicated test file for a single small regression when an appropriate subsystem suite already exists.

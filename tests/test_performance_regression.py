@@ -20,6 +20,26 @@ def test_worker_total_does_not_double_count_render_children():
     assert primary_worker_time({"render_enc": {"total": 18}}) == 0
 
 
+@pytest.mark.parametrize("status,headline,expected,show_speed", [
+    (None, {"speedup_x": 2}, "已交付", True),
+    ("cancelled", {"speedup_x": 2}, "已取消", False),
+    ("failed", {}, "失败", False),
+    ("analysis_completed", {}, "仅分析完成", False),
+    (None, {}, "完成状态未知", False),
+])
+def test_perf_report_respects_run_status(tmp_path, capsys, status, headline, expected, show_speed):
+    import json
+    from scripts.analyze_perf import analyze_file
+
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps({"pipeline_duration": 411, "run_context": {"status": status},
+                                "headline": headline}), encoding="utf-8")
+    analyze_file(path, 0)
+    report = capsys.readouterr().out
+    assert expected in report and "6.8min" in report
+    assert ("倍速" in report) == show_speed
+
+
 def test_perf_log_json_schema_validity(tmp_path):
     import json
     from src.hardware.monitor import PerfCollector, PerfRecord

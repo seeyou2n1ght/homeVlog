@@ -168,6 +168,7 @@ def scan_directory(
     with _ScanProgress() as progress:
         try:
             for target_dir in target_dirs:
+                directory_start = time.monotonic()
                 progress.update(f"检查目录 {target_dir}", total_added + total_skipped + total_frozen)
                 logger.info("scanning: %s (freeze=%dmin, skip_today=%s)", target_dir, freeze_minutes, skip_today,
                             extra={"startup_progress": True})
@@ -175,8 +176,17 @@ def scan_directory(
                     raise FileNotFoundError(f"输入目录不可用，停止本轮处理: {target_dir}")
 
                 progress.update(f"枚举目录 {target_dir}", total_added + total_skipped + total_frozen)
+                enumeration_start = waiting_since = time.monotonic()
+                enumeration_s = 0.0
+                first_entry_s = None
+                entry_count = 0
                 with os.scandir(target_dir) as entries:
                     for entry in entries:
+                        arrived = time.monotonic()
+                        enumeration_s += arrived - waiting_since
+                        if first_entry_s is None:
+                            first_entry_s = arrived - enumeration_start
+                        entry_count += 1
                         try:
                             progress.update(f"检查文件 {entry.path}", total_added + total_skipped + total_frozen)
                             if not entry.is_file() or not entry.name.endswith(".mp4"):
@@ -238,6 +248,13 @@ def scan_directory(
                             raise
                         finally:
                             progress.update(f"枚举目录 {target_dir}", total_added + total_skipped + total_frozen)
+                            waiting_since = time.monotonic()
+                finished = time.monotonic()
+                enumeration_s += finished - waiting_since
+                logger.info("目录扫描完成 %s: 条目=%d 目录检查=%.3fs 枚举首条=%s 枚举等待=%.3fs 目录总耗时=%.3fs",
+                            target_dir, entry_count, enumeration_start - directory_start,
+                            f"{first_entry_s:.3f}s" if first_entry_s is not None else "无",
+                            enumeration_s, finished - directory_start, extra={"startup_progress": True})
         except OSError:
             logger.exception("扫描失败，停止本轮处理；已入库记录保留，下次可继续。当前操作: %s", progress.state[0])
             raise

@@ -774,3 +774,235 @@ def test_window_trace_night_mode_safe_without_prior_analyze():
     offset = getattr(detector, "_analysis_start_offset", 0.0)
     assert detector._is_night_time(offset + 120.0) in (True, False)
 
+
+@pytest.mark.parametrize("scanner_raises", [False, True])
+def test_incomplete_coarse_scan_joins_and_reuses_audio(monkeypatch, scanner_raises):
+    from threading import Event, Thread
+    from unittest.mock import Mock
+    from src.stages import detector as module
+
+    detector = MotionDetector({}, decode_gpu="cpu")
+    features = np.ones(10, dtype=np.float32)
+    started, release = Event(), Event()
+
+    def read_audio(*args):
+        started.set()
+        assert release.wait(5)
+        return features
+
+    class ControlledReader(Thread):
+        def join(self, timeout=None):
+            release.set()
+            super().join(timeout)
+
+    def scan(*args, **kwargs):
+        assert started.wait(5)
+        if scanner_raises:
+            raise OSError("injected read failure")
+        return [], {"complete": False, "reason": "TIMEOUT", "watchdog_fired": True, "returncode": 1}
+
+    read = Mock(side_effect=read_audio)
+    monkeypatch.setattr(module.threading, "Thread", ControlledReader)
+    monkeypatch.setattr(detector, "_scan_keyframes_coarse", scan)
+    monkeypatch.setattr(detector, "_decode_audio_pipe", read)
+    monkeypatch.setattr(detector, "_decode_file_pipe", lambda *args: ([1], {}, {"complete": True}))
+    classify = Mock(return_value=([{"is_motion": False}], {}))
+    monkeypatch.setattr(detector, "analyze_frames", classify)
+    try:
+        detector.analyze("sample", file_duration=1800, has_audio=1, duration_verified=True)
+    finally:
+        release.set()
+    read.assert_called_once()
+    assert classify.call_args.kwargs["audio_data"] is features
+    assert detector.last_perf["coarse_scan_reason"] == ("OSError" if scanner_raises else "TIMEOUT")
+    assert detector.last_perf["coarse_scan_watchdog_fired"] is (not scanner_raises)
+    assert detector.last_perf["coarse_scan_s"] >= 0
+
+
+def test_audio_termination_unconfirmed_blocks_full_decode(monkeypatch):
+    from unittest.mock import Mock
+    from src.hardware.ffmpeg import MediaTerminationUnconfirmed
+
+    detector = MotionDetector({}, decode_gpu="cpu")
+    monkeypatch.setattr(detector, "_scan_keyframes_coarse", lambda *a, **kw: ([], {"complete": False}))
+    monkeypatch.setattr(detector, "_decode_audio_pipe", Mock(side_effect=MediaTerminationUnconfirmed("original reader")))
+    fallback = Mock()
+    monkeypatch.setattr(detector, "_fallback_full_decode", fallback)
+    with pytest.raises(MediaTerminationUnconfirmed, match="original reader"):
+        detector.analyze("sample", file_duration=1800, has_audio=1, duration_verified=True)
+    fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("indices", [[], [0], [0, 2], [0, 1, 2]])
+def test_coarse_scan_rejects_unpaired_timestamps(monkeypatch, indices):
+    import sys
+    from threading import BoundedSemaphore
+
+    detector = MotionDetector({"detection": {"analysis_resolution": "64x64"}}, decode_gpu="cpu")
+    log = "".join(f"[Parsed_showinfo_1] n: {i} pts: {i} pts_time:{i}.0\n" for i in indices)
+    command = [sys.executable, "-c", f"import sys; sys.stderr.write({log!r}); sys.stderr.flush(); "
+               "sys.stdout.buffer.write(bytes(2*64*64))"]
+    permit = BoundedSemaphore(1)
+    monkeypatch.setattr(detector, "_build_coarse_scan_cmd", lambda *a, **kw: (command, permit))
+    records, meta = detector._scan_keyframes_coarse("synthetic", file_duration=1800)
+    assert not records and not meta["complete"]
+    assert meta["reason"] == "KEYFRAME_PTS_MISMATCH"
+    assert permit.acquire(blocking=False)
+    permit.release()
+
+
+def test_long_coarse_scan_emits_energy_before_reading_another_frame():
+    detector = MotionDetector({}, decode_gpu="cpu")
+
+    def frames():
+        yield 0.0, np.zeros((64, 64), np.uint8)
+        raise AssertionError("long scan retained a frame until the next input")
+
+    assert next(detector._coarse_frame_records(frames(), 1800)).pts == 0.0
+
+def test_pyav_video_fallback_preserves_predecoded_audio(tmp_path, monkeypatch):
+    from tests.helpers_e2e import create_synthetic_clip
+
+    clip = create_synthetic_clip(tmp_path / "audio.mp4", duration_s=2, audio_windows=[(0.25, 1.5)])
+    detector = MotionDetector({}, decode_gpu="cpu")
+    features = detector._decode_audio_pipe(str(clip), 2)
+    assert features.size > 0
+    monkeypatch.setattr(detector, "_decode_file_pipe", lambda *args: ([], {}, {"complete": False}))
+    frames, _, reused, meta = detector._decode_file(str(clip), 2, features)
+    assert meta["complete"] and meta["has_audio"] and frames
+    assert reused is features
+
+
+def test_coarse_unknown_stop_takes_priority_over_audio_memory_error(monkeypatch):
+    from unittest.mock import Mock
+    from src.hardware.ffmpeg import MediaTerminationUnconfirmed
+
+    detector = MotionDetector({}, decode_gpu="cpu")
+    monkeypatch.setattr(detector, "_scan_keyframes_coarse", Mock(side_effect=MediaTerminationUnconfirmed("video reader")))
+    monkeypatch.setattr(detector, "_decode_audio_pipe", Mock(side_effect=MemoryError("audio budget")))
+    with pytest.raises(MediaTerminationUnconfirmed, match="video reader"):
+        detector.analyze("sample", file_duration=1800, has_audio=1, duration_verified=True)
+
+
+@pytest.mark.parametrize(
+    "base_status,prior_status,resolver_val,expect_called,expect_status",
+    [
+        ("SUSPICIOUS", "SUSPICIOUS", True, False, "SUSPICIOUS"),
+        ("STATIC", "STATIC", True, False, "STATIC"),
+        ("SUSPICIOUS", None, True, False, "SUSPICIOUS"),
+        ("STATIC", "SUSPICIOUS", True, True, "SUSPICIOUS"),
+        ("STATIC", "SUSPICIOUS", False, True, "STATIC"),
+    ],
+)
+def test_prescreen_prior_resolver_skipped_when_statuses_agree(
+    monkeypatch, base_status, prior_status, resolver_val, expect_called, expect_status
+):
+    from src.stages import prescreen
+
+    kf_payload = {"status": base_status, "result_json": '{"mode":"keyframes"}'}
+    if prior_status is not None:
+        kf_payload["_prior_active_result"] = {
+            "status": prior_status,
+            "result_json": '{"mode":"keyframes","prior":true}',
+        }
+    monkeypatch.setattr(prescreen, "_prescreen_keyframes", lambda **_kw: dict(kf_payload))
+
+    calls = []
+
+    def resolver():
+        calls.append(1)
+        return resolver_val
+
+    res = prescreen.prescreen_file(
+        "clip.mp4",
+        60.0,
+        {"detection": {"prescreen_mode": "keyframes"}},
+        prior_active_resolver=resolver,
+        resolve_prior_only_on_status_diff=True,
+    )
+    assert res["status"] == expect_status
+    assert bool(calls) is expect_called
+
+
+def test_fast_frame_luma_matches_exact_min_mean_median():
+    from src.algorithms.yolo_verifier import _fast_frame_luma
+
+    # Uniform & bimodal realistic uint8 surveillance frames
+    dark = np.full((360, 640, 3), 32, dtype=np.uint8)
+    assert _fast_frame_luma(dark) == pytest.approx(32.0, abs=1e-6)
+
+    grad = np.tile(np.linspace(10, 210, 640, dtype=np.uint8), (360, 1))
+    grad_bgr = np.stack([grad, grad, grad], axis=-1)
+    exact = float(np.minimum(np.mean(grad_bgr), np.median(grad_bgr)))
+    assert _fast_frame_luma(grad_bgr) == pytest.approx(exact, abs=1.0)
+
+    # Small / non-uint8 fallback remains exact
+    small = np.array([[10.0, 20.0], [30.0, 100.0]], dtype=np.float32)
+    assert _fast_frame_luma(small) == pytest.approx(25.0, abs=1e-6)
+
+
+def test_audio_reader_join_cancels_slow_reader_and_degrades_or_raises(monkeypatch):
+    import threading
+    from src.stages import detector as det_mod
+    from src.hardware.ffmpeg import MediaTerminationUnconfirmed
+
+    det = MotionDetector({}, decode_gpu="cpu")
+    monkeypatch.setattr(det_mod, "_audio_decode_timeout", lambda _dur: 0.05)
+
+    # 1. Reader exits cleanly once cancel_event is set -> degrades to silent video
+    cancel = threading.Event()
+    holder = []
+
+    def cooperative_reader():
+        assert cancel.wait(timeout=2.0)
+        holder.append(RuntimeError("Audio decode cancelled"))
+
+    t = threading.Thread(target=cooperative_reader, daemon=True)
+    t.start()
+    audio = det._join_audio_reader(t, holder, cancel, 60.0, "slow.mp4", force_cancel=True)
+    assert cancel.is_set()
+    assert not t.is_alive()
+    assert audio.size == 0
+
+    # 2. Unresponsive reader that ignores cancel -> raises MediaTerminationUnconfirmed
+    stuck_gate = threading.Event()
+    cancel2 = threading.Event()
+    holder2 = []
+
+    def stuck_reader():
+        stuck_gate.wait(timeout=5.0)
+
+    t2 = threading.Thread(target=stuck_reader, daemon=True)
+    t2.start()
+    monkeypatch.setattr(t2, "join", lambda timeout=None: None)
+    try:
+        with pytest.raises(MediaTerminationUnconfirmed, match="Audio reader termination unconfirmed"):
+            det._join_audio_reader(t2, holder2, cancel2, 60.0, "stuck.mp4", force_cancel=True)
+        assert cancel2.is_set()
+    finally:
+        stuck_gate.set()
+
+
+def test_tier2_windowed_last_perf_does_not_double_count_decode_and_analysis():
+    import time
+    from src.stages.detector import KeyframeRecord
+
+    det = MotionDetector({"detection": {"analysis_resolution": "64x64"}}, decode_gpu="cpu")
+    records = [KeyframeRecord(float(i * 4), 1.0, 2.0) for i in range(10)]
+    labels, _ = det._analyze_keyframe_records(
+        "sample.mp4",
+        start_offset=0.0,
+        file_duration=40.0,
+        effective_fps=1.0,
+        records=records,
+        coarse_meta={"scan_time": 1.25, "complete": True},
+        full_audio=np.array([], dtype=np.float32),
+        t_start=time.monotonic() - 1.30,
+    )
+    assert labels
+    assert det.last_perf["completion_reason"] == "ZERO_DECODE_FAST_PATH"
+    assert det.last_perf["decode_time"] == pytest.approx(1.25, abs=0.01)
+    assert det.last_perf["analysis_time"] < 0.5
+
+
+

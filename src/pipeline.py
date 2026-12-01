@@ -229,6 +229,8 @@ class StreamingOrchestrator:
         self._storage_unavailable_failure: str | None = None
         self.render_finished_event = threading.Event()
         self.batch_paths = []
+        self.preencoded_audio_path: Path | None = None
+        self.preencoded_audio_durations: list[float] | None = None
         self.batch_lock = threading.Lock()
         self.error_lock = threading.Lock()
         self.errors: list[str] = []
@@ -409,6 +411,7 @@ class StreamingOrchestrator:
                     is_prior_active=is_prior_active,
                     prior_active_resolver=(None if prior_known else
                                            lambda: self._await_prior_prescreen(filepath)),
+                    resolve_prior_only_on_status_diff=True,
                 )
                 if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
                     continue
@@ -451,17 +454,18 @@ class StreamingOrchestrator:
                 prescreen_has_audio = res.get("has_audio")
                 if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
                     continue
+                from src.core.identity import processing_fingerprint
+                fingerprint = (processing_fingerprint(filepath, self.config)
+                               if res["status"] in ("STATIC", "SUSPICIOUS") else None)
                 self.db.set_prescreen_result(filepath, res["status"], result_json,
-                                             has_audio=prescreen_has_audio, error_msg=res.get("error"))
+                                             has_audio=prescreen_has_audio, error_msg=res.get("error"),
+                                             fingerprint=fingerprint)
                 if res.get("media_duration", 0) > 0:
                     self.db.set_file_metadata(filepath, int(prescreen_has_audio or 0), res["media_duration"])
                     task["file_duration"] = res["media_duration"]
                     task["duration_verified"] = 1
                 if prescreen_has_audio is not None:
                     task["has_audio"] = int(prescreen_has_audio)
-                if res["status"] in ("STATIC", "SUSPICIOUS"):
-                    from src.core.identity import processing_fingerprint
-                    self.db.set_processing_fingerprint(filepath, processing_fingerprint(filepath, self.config))
                 with self._prescreen_results_condition:
                     self._prescreen_results[filepath] = res["status"]
                     self._prescreen_results_condition.notify_all()
@@ -582,7 +586,7 @@ class StreamingOrchestrator:
         worker_id: str = "",
         defer_post: bool = False,
     ):
-        from src.algorithms.segment import build_segments
+        from src.algorithms.segment import finalize_analysis_segments
 
         if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
             return
@@ -642,9 +646,9 @@ class StreamingOrchestrator:
                 post_roll=min(float(seg_cfg.get("post_roll", 1.5)), 0.6),
                 gap_tolerance=min(float(seg_cfg.get("gap_tolerance", 1.5)), 1.0),
             )
-            self.db.set_analysis_result(filepath, "ANALYZED", segments)
             from src.core.identity import processing_fingerprint
-            self.db.set_processing_fingerprint(filepath, processing_fingerprint(filepath, self.config))
+            self.db.set_analysis_result(filepath, "ANALYZED", segments,
+                                        fingerprint=processing_fingerprint(filepath, self.config))
             t_ana_done = time.monotonic()
             perf.add(
                 PerfRecord(
@@ -690,14 +694,34 @@ class StreamingOrchestrator:
             return
 
         previous_extent = json.loads(task["decode_completion"]) if task.get("decode_completion") else {}
-        labels, yolo_buffer = detector.analyze(
-            filepath,
-            start_offset=file_start_offset,
-            file_duration=float(task.get("file_duration") or 0.0),
-            has_audio=task.get("has_audio"),
-            duration_verified=bool(task.get("duration_verified")),
-            declared_duration=previous_extent.get("declared_duration_s"),
+        render_cfg = self.config.get("render", {})
+        local_staging_enabled = bool(
+            render_cfg.get("local_staging_enabled", render_cfg.get("local_staging", True))
         )
+        staged_for_analysis = None
+        if local_staging_enabled and Path(filepath).is_file():
+            from src.stages.renderer import _stage_source_for_render
+            staged_for_analysis = _stage_source_for_render(
+                filepath, pin=True, stage_label="analysis_stage"
+            )
+        analysis_succeeded = False
+        try:
+            labels, yolo_buffer = detector.analyze(
+                filepath,
+                start_offset=file_start_offset,
+                file_duration=float(task.get("file_duration") or 0.0),
+                has_audio=task.get("has_audio"),
+                duration_verified=bool(task.get("duration_verified")),
+                declared_duration=previous_extent.get("declared_duration_s"),
+            )
+            analysis_succeeded = bool(labels)
+        finally:
+            if staged_for_analysis is not None:
+                from src.stages.renderer import release_staged_source
+                release_staged_source(
+                    staged_for_analysis,
+                    unlink_if_unpinned=(not self.render_enabled or not analysis_succeeded),
+                )
         if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
             return
         
@@ -716,56 +740,16 @@ class StreamingOrchestrator:
                 try:
                     if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
                         return
-                    seg_cfg = self.config.get("segment", {})
-                    motion_absorb_threshold = float(seg_cfg.get("motion_absorb_energy_threshold", 12.0))
-                    segments = build_segments(
-                        labels,
-                        filepath,
-                        min_motion_dur=seg_cfg.get("min_motion_duration", 2.0),
-                        min_static_dur=seg_cfg.get("min_static_duration", 8.0),
-                        file_offset=file_start_offset,
-                        gap_tolerance=seg_cfg.get("gap_tolerance", 1.5),
-                        apply_smoothing=seg_cfg.get("apply_smoothing", False),
-                        pre_roll=seg_cfg.get("pre_roll", 1.0),
-                        post_roll=seg_cfg.get("post_roll", 1.5),
-                        motion_absorb_energy_threshold=motion_absorb_threshold,
+                    segments, yolo_before, yolo_telemetry = finalize_analysis_segments(
+                        labels, filepath, self.config, start_offset=file_start_offset,
+                        effective_fps=detector_lp.get("effective_fps") or detector_fps,
+                        effective_gpu=effective_gpu, yolo_verifier=yolo_verifier, yolo_buffer=yolo_buffer,
                     )
-
-                    yolo_before = len(segments)
-                    is_yolo_active = False
-                    yolo_telemetry = {}
-                    if yolo_verifier:
-                        is_yolo_active = True
-                        yolo_device = "cpu" if effective_gpu == "cpu" else self.config.get("hardware", {}).get("device", "cpu")
-                        # yolo_buffer 帧键以解码实际 effective_fps 为基准，禁止使用固定的 detector.fps
-                        effective_fps = detector_lp.get("effective_fps") or detector_fps
-                        segments = yolo_verifier.verify(
-                            filepath, segments, gpu=effective_gpu, device=yolo_device, frames_buffer=yolo_buffer, analysis_fps=effective_fps,
-                            labels=labels,
-                        )
-                        yolo_telemetry = dict(getattr(yolo_verifier, "last_telemetry", {}) or {})
-                        from src.algorithms.segment import _merge_same_state, _filter_short
-                        segments = _merge_same_state(segments, gap_tolerance=seg_cfg.get("gap_tolerance", 1.5))
-                        if seg_cfg.get("apply_smoothing", True):
-                            segments = _filter_short(
-                                segments,
-                                min_motion=seg_cfg.get("min_motion_duration", 2.0),
-                                min_static=seg_cfg.get("min_static_duration", 8.0),
-                                gap_tolerance=seg_cfg.get("gap_tolerance", 1.5),
-                                motion_absorb_energy_threshold=motion_absorb_threshold,
-                            )
-                    if (yolo_verifier is None or not getattr(yolo_verifier, "enabled", True)) and self.config.get("yolo", {}).get("enabled", False):
-                        for seg in segments:
-                            if seg.is_dynamic:
-                                seg.needs_review = True
-                                seg.review_reason = "YOLO_UNAVAILABLE"
-                    from src.algorithms.segment import refine_activity_segments
-                    segments = refine_activity_segments(segments, labels, self.config)
                     yolo_after = len(segments)
 
-                    self.db.set_analysis_result(filepath, "ANALYZED", segments)
                     from src.core.identity import processing_fingerprint
-                    self.db.set_processing_fingerprint(filepath, processing_fingerprint(filepath, self.config))
+                    self.db.set_analysis_result(filepath, "ANALYZED", segments,
+                                                fingerprint=processing_fingerprint(filepath, self.config))
 
                     t_ana_done = time.monotonic()
                     dur_total = round(t_ana_done - t0, 3)
@@ -791,7 +775,7 @@ class StreamingOrchestrator:
                                 "is_stolen": bool(task.get("is_stolen", False)),
                                 "segments_before_yolo": yolo_before,
                                 "segments_after_yolo": yolo_after,
-                                "yolo_streaming_verify": is_yolo_active,
+                                "yolo_streaming_verify": bool(yolo_verifier),
                                 "decode_time_s": decode_time,
                                 "analysis_time_s": analysis_time,
                                 "yolo_time_s": yolo_time,
@@ -1582,6 +1566,8 @@ class StreamingOrchestrator:
                                     nv_batch_durations.append(r_dur)
                             with self.batch_lock:
                                 self.batch_paths.append((b_idx, Path(res_path)))
+                            if audio_preencoder is not None:
+                                audio_preencoder.submit(b_idx, Path(res_path))
                             get_perf().add(
                                 PerfRecord(
                                     stage="render",
@@ -1768,6 +1754,16 @@ class StreamingOrchestrator:
                         with self.batch_lock:
                             self.render_worker_stats[worker_name]["handoff_to_nv"] = False
 
+        audio_preencoder = None
+        if immediate_file_batches and len(ordered_files) >= 2:
+            from src.stages.renderer import StreamingAudioConcatEncoder
+            from src.core.utils import TEMP_DIR
+            audio_preencoder = StreamingAudioConcatEncoder(
+                TEMP_DIR / f".concat_audio_{self.date}_cam{self.cam_index}_{id(self)}.m4a",
+                audio_cfg=audio_cfg,
+            )
+            audio_preencoder.start()
+
         # 启动渲染编队：异构模式下采用 2 NVENC + 1 QSV 三路并行
         render_threads = []
         if uses_software_pipeline(self.config):
@@ -1864,6 +1860,8 @@ class StreamingOrchestrator:
                     if status not in ("FAILED", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT") and filepath not in dispatched_files:
                         _enqueue_batch(order_index[filepath], [filepath])
                         dispatched_files.add(filepath)
+                    elif status in ("FAILED", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT") and audio_preencoder is not None:
+                        audio_preencoder.mark_skipped(order_index[filepath])
                 elif filepath in ordered_set:
                     ready_status[filepath] = status
                 elif status not in ("FAILED", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT"):
@@ -1904,11 +1902,31 @@ class StreamingOrchestrator:
             missing = [bi for bi in dispatched_batch_ids if bi not in accounted]
             if self.abort_event.is_set():
                 logger.info("Rendering cancelled: %d completed batches retained for resume", len(produced_ids))
+                if audio_preencoder is not None:
+                    audio_preencoder.abort()
             elif missing:
                 self._add_error(f"render batches silently dropped: {missing}")
                 logger.error("render reconciliation failed: dispatched=%s produced=%s missing=%s",
                              dispatched_batch_ids, sorted(produced_ids), missing)
+                if audio_preencoder is not None:
+                    audio_preencoder.abort()
+            elif audio_preencoder is not None:
+                with self.error_lock:
+                    has_errors = bool(self.errors)
+                if has_errors:
+                    audio_preencoder.abort()
+                else:
+                    with self.batch_lock:
+                        ordered_batches = sorted(self.batch_paths, key=lambda item: item[0])
+                    pre_res = audio_preencoder.finish(ordered_batches)
+                    if pre_res is not None:
+                        self.preencoded_audio_path, self.preencoded_audio_durations = pre_res
         finally:
+            if audio_preencoder is not None and self.preencoded_audio_path is None:
+                try:
+                    audio_preencoder.abort()
+                except MediaTerminationUnconfirmed as exc:
+                    self._stop_for_unconfirmed_media("streaming audio pre-encoder", exc)
             self.render_finished_event.set()
 
 
@@ -2142,8 +2160,7 @@ def process_date_cam(
     from src.stages.scanner import resolve_output_filename
     from src.stages import renderer
     settings=load_config() if config is None else config
-    rows=db.get_all_file_tasks_for_date(date,cam_index)
-    sample=rows[0]['filepath'] if rows else None
+    sample = db.first_source_path(date, cam_index)
     effective=resolve_camera_config(settings,cam_index=cam_index,filepath=sample) if settings.get('cameras') else settings
     filename=resolve_output_filename(effective.get('output',{}).get('naming','DailyVlog_{date}_{mac}.mp4'),
                                      date,cam_index,sample_filepath=sample,config=effective)
@@ -2208,11 +2225,9 @@ def _process_date_cam_owned(
 def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, config, observation):
     if config is None:
         config = load_config()
-    all_tasks = db.get_all_file_tasks_for_date(date, cam_index)
-    sample_filepath = all_tasks[0]["filepath"] if all_tasks else None
     if config.get("cameras"):
         from src.core.profiles import resolve_camera_config
-        config = resolve_camera_config(config, cam_index=cam_index, filepath=sample_filepath)
+        config = resolve_camera_config(config, cam_index=cam_index, filepath=db.first_source_path(date, cam_index))
     monitor = get_monitor()
     t_start = time.monotonic()
     # 失败任务自愈：将历史 FAILED 预筛/分析重置为 PENDING（retry_count 上限防护），
@@ -2406,6 +2421,12 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
         )
 
     candidate = output_path.with_name(output_path.stem + ".pending.mp4")
+    pre_audio = getattr(orchestrator, "preencoded_audio_path", None)
+    pre_durations = getattr(orchestrator, "preencoded_audio_durations", None)
+    if not isinstance(pre_audio, Path):
+        pre_audio = None
+    if not isinstance(pre_durations, list) or len(pre_durations) != len(batch_paths):
+        pre_durations = None
     concat_t0 = time.monotonic()
     concat_timings = {}
     ok = False
@@ -2414,15 +2435,22 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
             observation.set_phase("最终拼接中")
             with monitor.stage(f"final_concat_{date}_cam{cam_index}"):
                 db.set_render_status(date, cam_index, "RENDERING")
-                if len(batch_paths) == 1:
-                    shutil.copy2(batch_paths[0], candidate)
-                    ok = True
-                else:
-                    ok = concat_output_files(batch_paths, candidate, timings=concat_timings)
+                concat_kwargs = {
+                    "faststart": True,
+                    "timings": concat_timings,
+                    "audio_cfg": config.get("output", {}).get("audio", {}),
+                }
+                if pre_audio is not None:
+                    concat_kwargs["preencoded_audio"] = pre_audio
+                if pre_durations is not None:
+                    concat_kwargs["durations"] = pre_durations
+                ok = concat_output_files(batch_paths, candidate, **concat_kwargs)
         except (KeyboardInterrupt, SystemExit):
             concat_timings["status"] = "cancelled"
             raise
         finally:
+            if pre_audio is not None:
+                pre_audio.unlink(missing_ok=True)
             t_concat_done = time.monotonic()
             get_perf().add(PerfRecord(
                 stage="final_concat", file=output_path.name, gpu="cpu",
@@ -2568,8 +2596,8 @@ def run_pipeline(skip_render: bool = False, input_dir: list[str] | None = None, 
         from src.stages.scanner import resolve_camera_ui_name
         cam_names = set()
         for d, c in groups:
-            t_list = db.get_all_file_tasks_for_date(d, c)
-            s_dir = str(Path(t_list[0]["filepath"]).parent) if t_list else ""
+            sample = db.first_source_path(d, c)
+            s_dir = str(Path(sample).parent) if sample else ""
             cam_names.add(resolve_camera_ui_name(s_dir, cam_index=c, config=config or load_config()))
         cam_labels = sorted(cam_names)
         print_batch_startup_banner(

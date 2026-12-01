@@ -97,6 +97,7 @@ pts.txt
 .vscode/
 .idea/
 .claude/
+.codex/hooks.json
 .cursor/
 .gemini/
 .agents/

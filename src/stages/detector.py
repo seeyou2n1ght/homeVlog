@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from contextlib import contextmanager, nullcontext
+from itertools import chain, islice, pairwise
 import logging
 import math
 import os
@@ -32,13 +33,17 @@ from src.algorithms.filters import (
     _smooth_labels,
 )
 
-def _encode_yuv420p_to_jpeg(raw: bytes, w: int, h: int, gray_fallback: np.ndarray) -> bytes | np.ndarray:
-    yuv = np.frombuffer(raw, dtype=np.uint8).reshape((h * 3 // 2, w))
-    bgr = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
+def _encode_bgr_to_jpeg(bgr: np.ndarray, fallback: np.ndarray | None = None) -> bytes | np.ndarray:
     ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
     if ok:
         return encoded.tobytes()
-    return gray_fallback.copy()
+    return fallback.copy() if fallback is not None else bgr
+
+
+def _encode_yuv420p_to_jpeg(raw: bytes, w: int, h: int, gray_fallback: np.ndarray) -> bytes | np.ndarray:
+    yuv = np.frombuffer(raw, dtype=np.uint8).reshape((h * 3 // 2, w))
+    bgr = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
+    return _encode_bgr_to_jpeg(bgr, gray_fallback)
 
 __all__ = [
     "AudioEnergyVAD",
@@ -51,6 +56,18 @@ __all__ = [
     "DecodeStreamDecision",
     "evaluate_stream_completion",
 ]
+
+
+def _showinfo_timestamps(stream):
+    pattern = re.compile(rb"\bn:\s*(\d+)\s+pts:\s*\S+\s+pts_time:(\S+)")
+    for line in stream:
+        match = pattern.search(line)
+        if match:
+            try:
+                timestamp = float(match[2])
+            except ValueError:
+                timestamp = math.nan
+            yield int(match[1]), timestamp
 
 
 class KeyframeRecord(NamedTuple):
@@ -124,6 +141,22 @@ def detect_audio_activity(filepath: str, duration: float, config: dict):
     if not features.size:
         return [], {}
     return detector.vad.detect_events(features)
+
+
+def _resolve_read_path(filepath: str) -> str:
+    """Return local NVMe staged copy when available, preserving original path for metadata/logs."""
+    try:
+        from src.stages.renderer import get_staged_source
+        staged = get_staged_source(filepath)
+        if staged is not None:
+            return str(staged)
+    except Exception:
+        pass
+    return str(filepath)
+
+
+def _audio_decode_timeout(file_duration: float) -> float:
+    return max(120.0, min(max(0.0, float(file_duration or 0.0)) * 0.5, 900.0))
 
 
 class MotionDetector:
@@ -450,8 +483,63 @@ class MotionDetector:
         hour = (float(timestamp) % 86400.0) / 3600.0
         return (start <= hour < end) if start < end else (hour >= start or hour < end)
 
+    def _call_audio_pipe(
+        self, filepath: str, file_duration: float, cancel_event: threading.Event | None = None
+    ):
+        method = self._decode_audio_pipe
+        if cancel_event is not None and getattr(method, "__func__", None) is MotionDetector._decode_audio_pipe:
+            return method(filepath, file_duration, cancel_event=cancel_event)
+        return method(filepath, file_duration)
+
+    def _join_audio_reader(
+        self,
+        audio_thread: threading.Thread,
+        audio_holder: list,
+        cancel_event: threading.Event,
+        file_duration: float,
+        filepath: str,
+        *,
+        force_cancel: bool = False,
+        propagate_memory_error: bool = True,
+    ):
+        """Join concurrent audio reader with aligned timeout + active FFmpeg cancellation."""
+        from src.algorithms.audio_features import AudioFeatures
+
+        if force_cancel or FFmpegProcessRegistry.is_interrupted():
+            cancel_event.set()
+            audio_thread.join(timeout=15.0)
+        else:
+            audio_join_timeout = _audio_decode_timeout(file_duration) + 15.0
+            audio_thread.join(timeout=audio_join_timeout)
+            if audio_thread.is_alive():
+                logger.warning(
+                    "Audio decode thread exceeded %.1fs for %s; cancelling FFmpeg reader",
+                    audio_join_timeout, Path(filepath).name,
+                )
+                cancel_event.set()
+                audio_thread.join(timeout=15.0)
+
+        if audio_thread.is_alive():
+            raise MediaTerminationUnconfirmed(f"Audio reader termination unconfirmed: {Path(filepath).name}")
+        if not audio_holder:
+            if force_cancel or FFmpegProcessRegistry.is_interrupted():
+                return AudioFeatures(self.vad_sample_rate, self.vad_window_ms, self.buffer_limit // 4)
+            raise MediaTerminationUnconfirmed(f"Audio reader termination unconfirmed: {Path(filepath).name}")
+
+        res = audio_holder[0]
+        if isinstance(res, MediaTerminationUnconfirmed):
+            raise res
+        if isinstance(res, MemoryError):
+            if propagate_memory_error:
+                raise res
+            return res
+        if isinstance(res, Exception):
+            logger.warning("Audio decode failed for %s: %s; degrading to silent video", Path(filepath).name, res)
+            return AudioFeatures(self.vad_sample_rate, self.vad_window_ms, self.buffer_limit // 4)
+        return res
+
     def _decode_file(
-        self, filepath: str, file_duration: float = 0.0
+        self, filepath: str, file_duration: float = 0.0, predecoded_audio=None
     ) -> tuple[list, dict, object, dict]:
         """
         Phase 1 (信号量保护): 硬件解码采样帧到内存缓冲区。
@@ -460,14 +548,13 @@ class MotionDetector:
         返回 (grayscale_frames, yolo_buffer, audio_samples, metadata)。
         """
         effective_fps = self._resolve_effective_fps(file_duration)
-        predecoded_audio = getattr(self, "_predecoded_audio", None)
-        self._predecoded_audio = None
         audio_thread = None
         audio_holder = []
+        audio_cancel = threading.Event()
         if predecoded_audio is None and getattr(self, "audio_vad_enabled", False) and getattr(self, "has_audio_detected", 1) != 0:
             def _async_audio():
                 try:
-                    audio_holder.append(self._decode_audio_pipe(filepath, file_duration))
+                    audio_holder.append(self._call_audio_pipe(filepath, file_duration, audio_cancel))
                 except Exception as exc:
                     audio_holder.append(exc)
             audio_thread = threading.Thread(target=_async_audio, daemon=True)
@@ -478,32 +565,20 @@ class MotionDetector:
                 filepath, file_duration, effective_fps
             )
             if meta.get("aborted"):
+                if audio_thread is not None:
+                    self._join_audio_reader(
+                        audio_thread, audio_holder, audio_cancel, file_duration, filepath, force_cancel=True
+                    )
                 return [], {}, np.array([], dtype=np.float32), meta
             if frames and meta.get("complete", False):
                 full_audio = predecoded_audio
                 if full_audio is None and audio_thread is not None:
-                    audio_join_timeout = max(60.0, min(file_duration * 0.5, 300.0))
-                    audio_thread.join(timeout=audio_join_timeout)
-                    if audio_holder:
-                        res = audio_holder[0]
-                        if isinstance(res, MediaTerminationUnconfirmed):
-                            raise res
-                        elif isinstance(res, Exception):
-                            logger.warning("Audio decode failed for %s: %s; degrading to silent video", Path(filepath).name, res)
-                            from src.algorithms.audio_features import AudioFeatures
-                            full_audio = AudioFeatures(self.vad_sample_rate, self.vad_window_ms, self.buffer_limit // 4)
-                        else:
-                            full_audio = res
-                    elif audio_thread.is_alive():
-                        logger.warning(
-                            "Audio decode thread timed out after %.1fs for %s; degrading to silent video",
-                            audio_join_timeout, Path(filepath).name,
-                        )
-                        from src.algorithms.audio_features import AudioFeatures
-                        full_audio = AudioFeatures(self.vad_sample_rate, self.vad_window_ms, self.buffer_limit // 4)
+                    full_audio = self._join_audio_reader(
+                        audio_thread, audio_holder, audio_cancel, file_duration, filepath
+                    )
                 if full_audio is None:
                     try:
-                        full_audio = self._decode_audio_pipe(filepath, file_duration)
+                        full_audio = self._call_audio_pipe(filepath, file_duration, audio_cancel)
                     except MediaTerminationUnconfirmed:
                         raise
                     except Exception as exc:
@@ -533,17 +608,21 @@ class MotionDetector:
             )
         finally:
             if audio_thread is not None and audio_thread.is_alive():
-                audio_thread.join(timeout=2.0)
+                audio_cancel.set()
+                audio_thread.join(timeout=15.0)
+                if audio_thread.is_alive():
+                    raise MediaTerminationUnconfirmed(f"Audio reader termination unconfirmed: {Path(filepath).name}")
+        if predecoded_audio is not None:
+            return self._decode_file_pyav(filepath, file_duration, predecoded_audio)
         return self._decode_file_pyav(filepath, file_duration)
 
     def _decode_file_pipe(
         self, filepath: str, file_duration: float, effective_fps: float
     ) -> tuple[list, dict, dict]:
-        """ffmpeg 子进程管道解码：fps 抽帧 + GPU 缩放后仅下载采样帧。
+        """ffmpeg 子进程管道解码：fps 抽帧 + 下采样后仅回传采样帧。
 
-        对比 PyAV 逐帧全量解码（采样 660 帧需解码 9900 帧并全量 4K 回下载），
-        本路径解码侧在 GPU 完成 fps 过滤与缩放，仅 ~660 个 416x234 小帧经管道回传，
-        实测可将单文件解码耗时从 ~240s 降至 ~15-30s。
+        对比 PyAV 全量解码并回传 4K 帧，本路径仅按 effective_fps 抽帧并缩放到分析分辨率
+        （默认 640x360 yuvj420p/gray；CUDA 路径先 fps 抽帧并 hwdownload 后走抗锯齿 swscale，见 ADR0089/ADR0090）。
         """
         FFmpegProcessRegistry.reap_cleanups()
         from src.hardware.frame_pool import FramePool
@@ -577,9 +656,10 @@ class MotionDetector:
             hw_args = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
             vf = f"fps={effective_fps:.3f},hwdownload,format=nv12,scale={w}:{h}{range_suffix}"
 
+        io_path = _resolve_read_path(filepath)
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            *hw_args, "-i", str(filepath),
+            *hw_args, "-i", io_path,
             "-vf", vf, "-f", "rawvideo", "-pix_fmt", pix_fmt, "-",
         ]
 
@@ -737,11 +817,18 @@ class MotionDetector:
         }
         return decoded_frames, yolo_buffer, meta
 
-    def _decode_audio_pipe(self, filepath: str, file_duration: float):
+    def _decode_audio_pipe(
+        self,
+        filepath: str,
+        file_duration: float,
+        *,
+        cancel_event: threading.Event | None = None,
+    ):
         from src.algorithms.audio_features import AudioFeatures
         features = AudioFeatures(self.vad_sample_rate, self.vad_window_ms, self.buffer_limit // 4)
         if not self.audio_vad_enabled or getattr(self, "has_audio_detected", None) == 0:
             return features
+        io_path = _resolve_read_path(filepath)
         pending = bytearray()
         def consume(data):
             pending.extend(data)
@@ -750,15 +837,19 @@ class MotionDetector:
                 features.append(np.frombuffer(bytes(pending[:count]), dtype=np.float32))
                 del pending[:count]
         result = run_ffmpeg(
-            ["-vn", "-i", str(filepath), "-ac", "1", "-ar", str(self.vad_sample_rate), "-f", "f32le", "-"],
-            timeout=max(120, min(file_duration * .5, 1800)), stdout_consumer=consume,
+            ["-vn", "-i", io_path, "-ac", "1", "-ar", str(self.vad_sample_rate), "-f", "f32le", "-"],
+            timeout=_audio_decode_timeout(file_duration),
+            stdout_consumer=consume,
+            cancel_event=cancel_event,
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Audio decode cancelled")
         if result.returncode != 0 or pending:
             raise RuntimeError("Audio decode incomplete: " + result.stderr_text[-300:])
         return features
 
     def _decode_file_pyav(
-        self, filepath: str, file_duration: float = 0.0
+        self, filepath: str, file_duration: float = 0.0, predecoded_audio=None
     ) -> tuple[list, dict, object, dict]:
         """
         Phase 1 (信号量保护): 硬件解码全部帧到内存缓冲区。
@@ -831,7 +922,7 @@ class MotionDetector:
             if hw:
                 kwargs["hwaccel"] = hw
 
-            with av.open(str(filepath), timeout=30.0, **kwargs) as container:
+            with av.open(_resolve_read_path(filepath), timeout=30.0, **kwargs) as container:
                 video_stream = container.streams.video[0] if container.streams.video else None
                 audio_stream = container.streams.audio[0] if container.streams.audio else None
 
@@ -887,7 +978,7 @@ class MotionDetector:
                     watchdog_timeout = max(watchdog_timeout, (file_duration / effective_fps) * 4)
 
                 streams_to_decode = [video_stream]
-                if self.audio_vad_enabled and audio_stream is not None:
+                if predecoded_audio is None and self.audio_vad_enabled and audio_stream is not None:
                     streams_to_decode.append(audio_stream)
 
                 for frame in container.decode(*streams_to_decode):
@@ -936,8 +1027,8 @@ class MotionDetector:
                                     interpolation=cv2.INTER_LINEAR,
                                 )
                                 bgr_tmp = cv2.cvtColor(rgb_raw, cv2.COLOR_RGB2BGR)
-                        item = bgr_tmp
-                        jpeg_bytes += item.nbytes
+                        item = _encode_bgr_to_jpeg(bgr_tmp)
+                        jpeg_bytes += len(item) if isinstance(item, bytes) else item.nbytes
                         if jpeg_bytes > self.buffer_limit // 4:
                             raise MemoryError("YOLO candidate budget exceeded")
                         yolo_buffer[total_frames - 1] = item
@@ -990,7 +1081,7 @@ class MotionDetector:
 
         t_decode_end = time.monotonic()
 
-        full_audio = audio_features
+        full_audio = audio_features if predecoded_audio is None else predecoded_audio
 
         decision = evaluate_stream_completion(
             total_frames=total_frames,
@@ -1089,12 +1180,38 @@ class MotionDetector:
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "info", "-y",
             *demux_skip, "-skip_frame", "nokey",
-            *hw_args, "-i", str(filepath),
+            *hw_args, "-i", _resolve_read_path(filepath),
             "-vf", vf,
             "-fps_mode", "passthrough",
             "-f", "rawvideo", "-pix_fmt", "gray", "-",
         ]
         return cmd, io_sem
+
+    def _coarse_frame_records(self, frames, file_duration):
+        # Short clips switch EMA and night policy at exactly 60 keyframes.
+        prefix = list(islice(frames, 60)) if file_duration < 180.0 else []
+        duration = file_duration or (prefix[-1][0] + 3.0 if prefix else 0.0)
+        long_stream = duration >= 180.0 or len(prefix) == 60
+        ema = self.create_ema_model()
+        grid = self.create_grid_filter()
+        if long_stream and self.ema_enabled:
+            ema.alpha_bg = min(0.5, 1.0 - (1.0 - self.ema_alpha_bg) ** 15)
+            ema.alpha_fg = min(0.1, 1.0 - (1.0 - self.ema_alpha_fg) ** 15)
+
+        previous_time = None
+        previous_roi = None
+        for timestamp, roi in chain(prefix, frames):
+            dt = 3.0 if previous_time is None else max(0.1, timestamp - previous_time)
+            previous_time = timestamp
+            if self.ema_enabled:
+                saliency, _, _ = ema.update(roi)
+            else:
+                saliency = (cv2.absdiff(roi, previous_roi).astype(np.float32)
+                            if previous_roi is not None else np.zeros_like(roi, dtype=np.float32))
+                previous_roi = roi
+            night = not long_stream and self._is_night_time(self._analysis_start_offset + timestamp)
+            energy, _, stats = grid.process_frame(saliency, dt, is_night_mode=night)
+            yield KeyframeRecord(timestamp, energy, float(stats["max_cell_energy"]))
 
     def _scan_keyframes_coarse(
         self,
@@ -1107,21 +1224,6 @@ class MotionDetector:
         and 8x8 spatial grid cell max energy in-memory.
         """
         FFmpegProcessRegistry.reap_cleanups()
-        avg_gop = 3.0
-        max_gop = 3.0
-        if keyframe_pts is None and "_extract_keyframe_pts" in self.__dict__:
-            try:
-                keyframe_pts, extracted_dur, avg_gop, max_gop = self._extract_keyframe_pts(filepath)
-                if file_duration <= 0.0:
-                    file_duration = extracted_dur
-            except Exception as e:
-                logger.warning("Keyframe extraction failed for %s: %s", Path(filepath).name, e)
-                return [], {"complete": False, "reason": "DEMUX_FAILED"}
-            if not keyframe_pts:
-                return [], {"complete": False, "reason": "NO_KEYFRAMES"}
-        elif keyframe_pts is not None and not keyframe_pts:
-            return [], {"complete": False, "reason": "NO_KEYFRAMES"}
-
         try:
             cmd, io_sem = self._build_coarse_scan_cmd(filepath, decode_gpu, file_duration=file_duration)
         except TypeError:
@@ -1136,9 +1238,6 @@ class MotionDetector:
         x, y = int(w * self.roi[0]), int(h * self.roi[1])
         rw, rh = int(w * self.roi[2]), int(h * self.roi[3])
 
-        ema = self.create_ema_model()
-        grid = self.create_grid_filter()
-
         pipe_key = f"pipe_coarse_{Path(filepath).name}_{time.monotonic()}"
         safe_stem = Path(filepath).stem.replace(" ", "_")
         from src.core.utils import TEMP_DIR
@@ -1147,14 +1246,13 @@ class MotionDetector:
 
         proc = None
         watchdog_timer = None
-        timed_out = threading.Event()
+        watchdog_fired = threading.Event()
         records: list[KeyframeRecord] = []
-        raw_rois: list[np.ndarray] = []
-        err_text = ""
+        scan_error = None
         t_start = time.monotonic()
 
         try:
-            with open(err_log, "wb") as f_err:
+            with open(err_log, "wb") as f_err, err_log.open("rb") as timestamps:
                 try:
                     proc = FFmpegProcessRegistry.start(
                         pipe_key, cmd, stdout=subprocess.PIPE, stderr=f_err, bufsize=1024*1024
@@ -1167,7 +1265,7 @@ class MotionDetector:
                 def _kill_on_timeout():
                     try:
                         if proc and not FFmpegProcessRegistry.has_exited(proc):
-                            timed_out.set()
+                            watchdog_fired.set()
                             FFmpegProcessRegistry.terminate(pipe_key)
                     except Exception as error:
                         logger.error("Coarse scan watchdog stop failed for %s: %s", pipe_key, error)
@@ -1176,18 +1274,32 @@ class MotionDetector:
                 watchdog_timer.daemon = True
                 watchdog_timer.start()
 
-                while True:
-                    raw = proc.stdout.read(frame_size)
-                    if len(raw) < frame_size:
-                        break
-                    gray = np.frombuffer(raw, dtype=np.uint8).reshape((h, w))
-                    roi = gray[y:y+rh, x:x+rw]
-                    raw_rois.append(roi.copy())
+                # showinfo emits its indexed timestamp before forwarding each frame to stdout.
+                def timed_rois():
+                    nonlocal scan_error
+                    pts = (enumerate(keyframe_pts) if keyframe_pts is not None
+                           else _showinfo_timestamps(timestamps))
+                    for index, raw in enumerate(iter(lambda: proc.stdout.read(frame_size), b"")):
+                        if len(raw) != frame_size:
+                            scan_error = "PARTIAL_FRAME"
+                            return
+                        item = next(pts, None)
+                        if item is None or item[0] != index or not math.isfinite(item[1]):
+                            scan_error = "KEYFRAME_PTS_MISMATCH"
+                            return
+                        gray = np.frombuffer(raw, dtype=np.uint8).reshape((h, w))
+                        yield item[1], gray[y:y+rh, x:x+rw]
+                    if next(pts, None) is not None:
+                        scan_error = "KEYFRAME_PTS_MISMATCH"
+
+                records = list(self._coarse_frame_records(timed_rois(), file_duration))
+                if scan_error:
+                    FFmpegProcessRegistry.terminate(pipe_key)
 
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    timed_out.set()
+                    scan_error = "PROCESS_EXIT_TIMEOUT"
                     FFmpegProcessRegistry.terminate(pipe_key)
                     FFmpegProcessRegistry.wait_for_exit(proc, timeout=5)
                 except BaseException:
@@ -1221,78 +1333,33 @@ class MotionDetector:
                 except OSError:
                     pass
             try:
-                if err_log.exists():
-                    err_text = err_log.read_bytes().decode("utf-8", errors="ignore")
-            except OSError:
-                pass
-            err_log.unlink(missing_ok=True)
-            io_sem.release()
+                err_log.unlink(missing_ok=True)
+            finally:
+                io_sem.release()
 
-        if not raw_rois:
-            reason = "DEMUX_FAILED" if (proc is None or (proc.returncode is not None and proc.returncode != 0)) else "NO_KEYFRAMES"
-            return [], {"complete": False, "reason": reason}
-
-        if keyframe_pts is None:
-            pts_list = [float(m) for m in re.findall(r"pts_time:([0-9.]+)", err_text)]
-            if pts_list:
-                keyframe_pts = pts_list
-                duration = file_duration if file_duration > 0.0 else (pts_list[-1] + 3.0)
-                if file_duration <= 0.0:
-                    file_duration = duration
-                gops = [b - a for a, b in zip(pts_list, pts_list[1:]) if b >= a]
-                avg_gop = max(0.1, duration / max(1, len(pts_list)))
-                max_gop = max(gops) if gops else avg_gop
-            else:
-                try:
-                    keyframe_pts, extracted_dur, avg_gop, max_gop = self._extract_keyframe_pts(filepath)
-                    if file_duration <= 0.0:
-                        file_duration = extracted_dur
-                except Exception as e:
-                    logger.warning("Keyframe extraction failed for %s: %s", Path(filepath).name, e)
-                    return [], {"complete": False, "reason": "DEMUX_FAILED"}
-                if not keyframe_pts:
-                    return [], {"complete": False, "reason": "NO_KEYFRAMES"}
-
-        is_long_keyframe_stream = len(raw_rois) >= 60 or file_duration >= 180.0
-        if is_long_keyframe_stream and self.ema_enabled:
-            ema.alpha_bg = min(0.5, 1.0 - (1.0 - self.ema_alpha_bg) ** 15)
-            ema.alpha_fg = min(0.1, 1.0 - (1.0 - self.ema_alpha_fg) ** 15)
-
-        prev_t = 0.0
-        prev_roi = None
-        for frame_idx, roi in enumerate(raw_rois):
-            t = keyframe_pts[frame_idx] if frame_idx < len(keyframe_pts) else (prev_t + 3.0)
-            dt = max(0.1, t - prev_t) if frame_idx > 0 else 3.0
-            prev_t = t
-
-            if self.ema_enabled:
-                saliency, _, _ = ema.update(roi)
-            else:
-                saliency = cv2.absdiff(roi, prev_roi).astype(np.float32) if prev_roi is not None else np.zeros_like(roi, dtype=np.float32)
-                prev_roi = roi.copy()
-
-            night_flag = False if is_long_keyframe_stream else self._is_night_time(getattr(self, "_analysis_start_offset", 0.0) + t)
-            eff_energy, is_grid_motion, stats = grid.process_frame(
-                saliency, dt, is_night_mode=night_flag
-            )
-            max_cell_e = float(stats.get("max_cell_energy", 0.0))
-
-            records.append(KeyframeRecord(
-                pts=t,
-                energy=eff_energy,
-                max_cell_energy=max_cell_e,
-            ))
-
+        if watchdog_fired.is_set():
+            reason = "TIMEOUT"
+        elif scan_error:
+            reason = scan_error
+        elif proc.returncode != 0:
+            reason = "DEMUX_FAILED"
+        else:
+            reason = "COMPLETE" if records else "NO_KEYFRAMES"
         meta = {
-            "complete": (proc.returncode == 0 if proc else False) and len(records) > 0,
-            "keyframes": len(records),
-            "frames": len(records),
+            "complete": reason == "COMPLETE",
+            "reason": reason,
+            "watchdog_fired": watchdog_fired.is_set(),
+            "returncode": proc.returncode,
             "scan_time": round(time.monotonic() - t_start, 3),
-            "avg_gop_s": avg_gop,
-            "avg_gop": avg_gop,
-            "max_gop_s": max_gop,
-            "max_gop": max_gop,
         }
+        if not meta["complete"]:
+            return [], meta
+        duration = file_duration or records[-1].pts + 3.0
+        avg_gop = max(0.1, duration / len(records))
+        max_gop = max((b.pts - a.pts for a, b in pairwise(records)
+                       if b.pts >= a.pts), default=avg_gop)
+        meta.update(keyframes=len(records), frames=len(records), avg_gop_s=avg_gop,
+                    avg_gop=avg_gop, max_gop_s=max_gop, max_gop=max_gop)
         return records, meta
 
     def _synthesize_static_labels(
@@ -1512,7 +1579,7 @@ class MotionDetector:
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-ss", f"{w_start:.3f}", "-to", f"{w_end:.3f}",
-            *hw_args, "-i", str(filepath),
+            *hw_args, "-i", _resolve_read_path(filepath),
             "-vf", vf, "-f", "rawvideo", "-pix_fmt", pix_fmt, "-",
         ]
 
@@ -1804,49 +1871,73 @@ class MotionDetector:
         # 1. Concurrent Audio VAD Decode
         audio_thread = None
         audio_holder = []
+        audio_cancel = threading.Event()
         if getattr(self, "audio_vad_enabled", False) and getattr(self, "has_audio_detected", 1) != 0:
             def _async_audio():
                 try:
-                    audio_holder.append(self._decode_audio_pipe(filepath, file_duration))
+                    audio_holder.append(self._call_audio_pipe(filepath, file_duration, audio_cancel))
                 except Exception as exc:
                     audio_holder.append(exc)
             audio_thread = threading.Thread(target=_async_audio, daemon=True)
             audio_thread.start()
 
-        # 2. Keyframe Demux PTS & Tier 1 Coarse Scan
-        with self._acquire_device_lease() as device:
-            records, coarse_meta = self._scan_keyframes_coarse(
-                filepath, file_duration, keyframe_pts=None, decode_gpu=device
-            )
-
-        if not records or not coarse_meta.get("complete", True):
-            raise RuntimeError(f"Coarse keyframe scan incomplete for {filepath}")
-
-        # 3. Join Audio VAD
-        full_audio = None
-        if audio_thread is not None:
-            audio_join_timeout = max(60.0, min(file_duration * 0.5, 300.0))
-            audio_thread.join(timeout=audio_join_timeout)
-            if audio_holder:
-                res = audio_holder[0]
-                if isinstance(res, MediaTerminationUnconfirmed):
-                    raise res
-                elif isinstance(res, Exception):
-                    logger.warning("Audio decode failed for %s: %s; degrading to silent video", Path(filepath).name, res)
-                    from src.algorithms.audio_features import AudioFeatures
-                    full_audio = AudioFeatures(self.vad_sample_rate, self.vad_window_ms, self.buffer_limit // 4)
-                else:
-                    full_audio = res
-            elif audio_thread.is_alive():
-                logger.warning(
-                    "Audio decode thread timed out after %.1fs for %s; degrading to silent video",
-                    audio_join_timeout, Path(filepath).name,
+        # Always collect the original audio reader before deciding on a video fallback.
+        scan_start = time.monotonic()
+        full_audio = np.array([], dtype=np.float32)
+        scan_aborted = False
+        try:
+            with self._acquire_device_lease() as device:
+                records, coarse_meta = self._scan_keyframes_coarse(
+                    filepath, file_duration, keyframe_pts=None, decode_gpu=device
                 )
-                from src.algorithms.audio_features import AudioFeatures
-                full_audio = AudioFeatures(self.vad_sample_rate, self.vad_window_ms, self.buffer_limit // 4)
-        if full_audio is None:
-            full_audio = np.array([], dtype=np.float32)
+        except (MemoryError, MediaTerminationUnconfirmed):
+            scan_aborted = True
+            raise
+        except Exception as exc:
+            logger.warning("Keyframe scan failed for %s: %s", Path(filepath).name, exc)
+            records, coarse_meta = [], {"complete": False, "reason": type(exc).__name__}
+        finally:
+            scan_elapsed = time.monotonic() - scan_start
+            if audio_thread is not None:
+                full_audio = self._join_audio_reader(
+                    audio_thread,
+                    audio_holder,
+                    audio_cancel,
+                    file_duration,
+                    filepath,
+                    force_cancel=scan_aborted,
+                    propagate_memory_error=(not scan_aborted),
+                )
 
+        complete = bool(records) and coarse_meta.get("complete", True)
+        scan_reason = coarse_meta.get("reason") or ("COMPLETE" if complete else "INCOMPLETE")
+        if complete:
+            try:
+                outcome = self._analyze_keyframe_records(
+                    filepath, start_offset, file_duration, effective_fps, records, coarse_meta, full_audio, t_start
+                )
+            except (MemoryError, MediaTerminationUnconfirmed):
+                raise
+            except Exception as exc:
+                logger.warning("Window analysis failed for %s: %s; using full decode", Path(filepath).name, exc)
+                outcome = "WINDOW_ANALYSIS_FAILED"
+        else:
+            logger.warning("Keyframe scan incomplete for %s (%s); using full decode", Path(filepath).name, scan_reason)
+            outcome = "COARSE_SCAN_INCOMPLETE"
+        if isinstance(outcome, str):
+            outcome = self._fallback_full_decode(
+                filepath, start_offset, file_duration, has_audio, fallback_reason=outcome,
+                predecoded_audio=full_audio if audio_thread is not None else None,
+            )
+        self.last_perf.update(coarse_scan_s=round(scan_elapsed, 3), coarse_scan_reason=scan_reason,
+                              coarse_scan_watchdog_fired=coarse_meta.get("watchdog_fired", False),
+                              coarse_scan_returncode=coarse_meta.get("returncode"))
+        return outcome
+
+    def _analyze_keyframe_records(
+        self, filepath, start_offset, file_duration, effective_fps, records, coarse_meta, full_audio, t_start,
+    ) -> tuple[list[dict], dict[int, np.ndarray]] | str:
+        """Return windowed labels or the reason a full video decode is required."""
         audio_events: list[tuple[float, float, str]] = []
         vad_stats: dict = {}
         if self.audio_vad_enabled and full_audio is not None and full_audio.size > 0:
@@ -1879,13 +1970,7 @@ class MotionDetector:
         if len(records) < 2 or avg_gop > 8.0 or (max_gop > 15.0 and len(records) >= 3):
             fallback_reason = "FALLBACK_SPARSE_GOP"
             logger.info("Sparse GOP detected (avg=%.1fs, count=%d); falling back to full decode", avg_gop, len(records))
-            self._predecoded_audio = full_audio
-            try:
-                return self._fallback_full_decode(
-                    filepath, start_offset, file_duration, has_audio, fallback_reason=fallback_reason
-                )
-            finally:
-                self._predecoded_audio = None
+            return fallback_reason
 
         # 5. Resolve Awakened Windows
         windows = self._resolve_awakened_windows(
@@ -1911,7 +1996,7 @@ class MotionDetector:
             }
             self.last_perf = {
                 "decode_time": coarse_scan_time,
-                "analysis_time": round(time.monotonic() - t_start, 3),
+                "analysis_time": round(max(0.0, (time.monotonic() - t_start) - coarse_scan_time), 3),
                 "frames": len(labels),
                 "motion_ratio": 0.0,
                 "early_term": False,
@@ -1934,13 +2019,7 @@ class MotionDetector:
                 Path(filepath).name, fallback_reason,
             )
             completion_fallback_reason = "FALLBACK_DENSE_MOTION" if "ACTIVE_RATIO" in fallback_reason else fallback_reason
-            self._predecoded_audio = full_audio
-            try:
-                return self._fallback_full_decode(
-                    filepath, start_offset, file_duration, has_audio, fallback_reason=completion_fallback_reason
-                )
-            finally:
-                self._predecoded_audio = None
+            return completion_fallback_reason
 
         # 8. Tier 2 Awakened Window Fine Decoding
         if "_decode_file_window" not in self.__dict__ and len(windows) > 1:
@@ -1967,6 +2046,7 @@ class MotionDetector:
 
         window_traces: list[tuple[float, float, object]] = []
         total_window_frames = 0
+        t_win_start = time.monotonic()
         with self._acquire_device_lease() as device:
             for w_start, w_end in windows:
                 res = self._decode_file_window(
@@ -2000,8 +2080,10 @@ class MotionDetector:
                     frames_count = 0
                 total_window_frames += frames_count
                 window_traces.append((w_start, w_end, win_trace))
+        t_win_end = time.monotonic()
 
         # 8. Contiguous Timeline Stitching
+        t_stitch_start = time.monotonic()
         labels = self._stitch_windowed_labels(
             windows=windows,
             window_traces=window_traces,
@@ -2013,6 +2095,9 @@ class MotionDetector:
         )
 
         t_end = time.monotonic()
+        coarse_scan_time = float(coarse_meta.get("scan_time", 0.0) or 0.0)
+        window_decode_s = max(0.0, t_win_end - t_win_start)
+        stitch_s = max(0.0, t_end - t_stitch_start)
         motion_count = sum(1 for lbl in labels if lbl.get("is_motion"))
         self.decode_completion = {
             "reason": "NORMAL_COMPLETION",
@@ -2023,8 +2108,8 @@ class MotionDetector:
             "error": "",
         }
         self.last_perf = {
-            "decode_time": round(t_end - t_start, 3),
-            "analysis_time": round(t_end - t_start, 3),
+            "decode_time": round(coarse_scan_time + window_decode_s, 3),
+            "analysis_time": round(stitch_s, 3),
             "frames": total_window_frames,
             "motion_ratio": round(motion_count / len(labels), 3) if labels else 0.0,
             "early_term": False,
@@ -2044,11 +2129,16 @@ class MotionDetector:
         file_duration: float,
         has_audio: int | None,
         fallback_reason: str = "NORMAL_COMPLETION",
+        predecoded_audio=None,
     ) -> tuple[list[dict], dict[int, np.ndarray]]:
         """Fallback to standard sequential full decode."""
         with self._acquire_device_lease() as device:
             self._stream_motion = True
-            decoded_frames, yolo_buffer, full_audio, decode_meta = self._decode_file(filepath, file_duration)
+            if predecoded_audio is None:
+                decoded = self._decode_file(filepath, file_duration)
+            else:
+                decoded = self._decode_file(filepath, file_duration, predecoded_audio)
+            decoded_frames, yolo_buffer, full_audio, decode_meta = decoded
         has_audio = decode_meta.get("has_audio", has_audio)
         effective_fps = decode_meta.get("effective_fps", self.fps)
         t_decode_end = time.monotonic()
@@ -2137,7 +2227,7 @@ class MotionDetector:
                 raise TimeoutError("Metadata I/O admission timed out")
             try:
                 try:
-                    with av.open(str(filepath), timeout=30.0) as container:
+                    with av.open(_resolve_read_path(filepath), timeout=30.0) as container:
                         stream = container.streams.video[0]
                         actual_duration = (float(stream.duration * stream.time_base) if stream.duration
                                            else float(container.duration or 0) / av.time_base)
@@ -2159,20 +2249,7 @@ class MotionDetector:
             self.has_audio_detected = has_audio
 
         if self.iframe_prescreen_enabled and file_duration >= getattr(self, "iframe_min_file_duration", 0.0):
-            try:
-                return self._analyze_windowed(
-                    filepath=filepath,
-                    start_offset=start_offset,
-                    file_duration=file_duration,
-                    has_audio=has_audio,
-                )
-            except (MemoryError, MediaTerminationUnconfirmed):
-                raise
-            except Exception as e:
-                logger.warning(
-                    "I-frame windowed analysis failed for %s: %s; falling back to full decode",
-                    Path(filepath).name, e,
-                )
+            return self._analyze_windowed(filepath, start_offset, file_duration, has_audio)
 
         return self._fallback_full_decode(
             filepath=filepath,

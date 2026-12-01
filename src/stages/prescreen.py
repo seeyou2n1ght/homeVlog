@@ -456,6 +456,8 @@ def prescreen_file(
     gpu: str = "qsv",
     is_prior_active: bool = False,
     prior_active_resolver: Callable[[], bool] | None = None,
+    *,
+    resolve_prior_only_on_status_diff: bool = False,
 ) -> dict:
     """按需逐帧提取 + 即时早停 diff: 只要发现一次动静即终止提取，极速抛弃。"""
     det_cfg = config.get("detection", {})
@@ -486,9 +488,14 @@ def prescreen_file(
         if kf_res.get("status") != "FALLBACK":
             prior_result = kf_res.pop('_prior_active_result', None)
             if prior_active_resolver is not None:
-                is_prior_active = prior_active_resolver()
-                if is_prior_active and prior_result is not None:
-                    kf_res = prior_result
+                needs_prior = (
+                    not resolve_prior_only_on_status_diff
+                    or (prior_result is not None and kf_res.get("status") != prior_result.get("status"))
+                )
+                if needs_prior:
+                    is_prior_active = prior_active_resolver()
+                    if is_prior_active and prior_result is not None:
+                        kf_res = prior_result
             return kf_res
         fallback_error = kf_res.get("error")
     elif mode == "stream_fps":

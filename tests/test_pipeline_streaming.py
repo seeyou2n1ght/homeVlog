@@ -224,13 +224,15 @@ def test_analysis_result_survives_queue_metrics(tmp_path, with_labels):
     from src.hardware.monitor import PerfCollector
     db = VlogDatabase(tmp_path / "analysis.db")
     try:
-        db.add_file_task("clip.mp4", 0, "20260901", "20260901000000", "20260901000010", 10)
+        source = tmp_path / "clip.mp4"
+        source.write_bytes(b"controlled source")
+        db.add_file_task(str(source), 0, "20260901", "20260901000000", "20260901000010", 10)
         orch = StreamingOrchestrator(db, "20260901", 0, {}, render_enabled=False, dashboard_enabled=False)
         labels = [{"time": float(t), "state": "DYNAMIC", "energy": 8, "raw_energy": 8} for t in range(11)] if with_labels else []
         detector = SimpleNamespace(analyze=lambda *a, **k: (labels, {}), decode_gpu="cpu", last_perf={}, fps=1)
         perf = PerfCollector()
         now = time.monotonic()
-        orch._execute_analysis_task({"file_duration": 10, "_analysis_queued_at": now - 3}, "clip.mp4", 0,
+        orch._execute_analysis_task({"file_duration": 10, "_analysis_queued_at": now - 3}, str(source), 0,
                                     detector, None, "cpu", perf, now)
         msg = orch.render_batch_queue.get_nowait()
         assert msg["status"] == ("ANALYZED" if with_labels else "FAILED")
@@ -524,6 +526,7 @@ class TestProcessDateCamPipeline:
         db_path = tmp_path / "test_srt.db"
         db = VlogDatabase(db_path=db_path)
         fname = str(tmp_path / "00_20260901100000_20260901100500.mp4")
+        Path(fname).write_bytes(b"controlled source")
         db.add_file_task(fname, 0, "20260901", "20260901100000", "20260901100500", 300.0)
         db.set_prescreen_result(fname, "STATIC")
         if empty_source:
@@ -550,6 +553,8 @@ class TestProcessDateCamPipeline:
         db.set_processing_fingerprint(fname, processing_fingerprint(fname, cfg_patch))
         try:
             with patch("src.pipeline.StreamingOrchestrator", return_value=mock_orch), \
+                 patch("src.pipeline.concat_output_files",
+                       side_effect=lambda paths, dest, **kw: dest.write_bytes(paths[0].read_bytes())), \
                  patch("src.pipeline.load_config", return_value=cfg_patch), \
                  patch("src.pipeline.get_monitor"), \
                  patch("src.pipeline.OUTPUT_DIR", out_dir), \
@@ -959,7 +964,8 @@ class TestProcessDateCamPipeline:
 
 def test_prescreen_audio_gate_disabled_by_default(tmp_path):
     db = VlogDatabase(db_path=tmp_path / "audio_gate.db")
-    filepath = "cam0_audio_gate_test.mp4"
+    filepath = str(tmp_path / "cam0_audio_gate_test.mp4")
+    Path(filepath).write_bytes(b"controlled source")
     db.add_file_task(filepath, 0, "20260901", "20260901000000", "20260901001000", 600.0)
 
     cfg = {
@@ -1069,6 +1075,7 @@ def test_ordered_prescreen_cache_revision_invalidates_only_requested_day(tmp_pat
     try:
         for date in ('20260901', '20260902'):
             source = str(tmp_path / (date + '.mp4'))
+            Path(source).write_bytes(b"controlled source")
             db.add_file_task(source, 0, date, date + '000000', date + '000100', 60)
             db.set_prescreen_result(source, 'STATIC')
             old = render_fingerprint([source], 'analysis-v4-window-evidence', 'analysis', 0, {}, {}, selected)
@@ -1087,7 +1094,8 @@ def test_prescreen_audio_gate_enabled_wakes_up_suspicious(tmp_path, events):
     """验证当启用 prescreen_audio_gate 时，画面静态但有声音事件的文件被成功唤醒为 SUSPICIOUS。"""
     import json
     db = VlogDatabase(db_path=tmp_path / "audio_gate_enabled.db")
-    filepath = "cam0_crying_baby_dark.mp4"
+    filepath = str(tmp_path / "cam0_crying_baby_dark.mp4")
+    Path(filepath).write_bytes(b"controlled source")
     db.add_file_task(filepath, 0, "20260901", "20260901000000", "20260901001000", 600.0)
 
     cfg = {
@@ -1634,6 +1642,15 @@ def test_real_software_delivery_commits_media_subtitles_and_manifest(tmp_path, m
         assert pipeline.process_date_cam(db, "20260901", 0, dashboard_enabled=False)
         output = out_dir / "DailyVlog_20260901_cam0.mp4"
         assert valid_video(output, count, checkpoints=[1] if count == 2 else (), require_audio=True)
+        with output.open("rb") as handle:
+            while True:
+                header = handle.read(8)
+                assert len(header) == 8
+                size, atom = int.from_bytes(header[:4], "big"), header[4:]
+                if atom == b"moov":
+                    break
+                assert atom != b"mdat" and size >= 8
+                handle.seek(size - 8, 1)
         with av.open(str(output)) as media:
             assert len(list(media.decode(video=0))) == count * 20
         with av.open(str(output)) as media:

@@ -446,13 +446,3 @@ def get_perf() -> PerfCollector:
     if _perf is None:
         _perf = PerfCollector()
     return _perf
-
-
-# ---------------------------------------------------------------------------
-# Intel iGPU Performance Counter Discovery (Windows only) - Deprecated
-# ---------------------------------------------------------------------------
-
-
-def _discover_intel_gpu_counters() -> dict[str, str]:
-    """Deprecated: Intel iGPU counter discovery removed to eliminate startup delay."""
-    return {}

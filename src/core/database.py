@@ -137,27 +137,31 @@ class VlogDatabase:
 
     def invalidate_stale_results(self, date, cam_index, config):
         from src.core.identity import processing_fingerprint
-        rows = self.get_all_file_tasks_for_date(date, cam_index)
-        stale = [r["filepath"] for r in rows if r["prescreen_status"] in ("STATIC", "SUSPICIOUS")
-                 and r.get("processing_fingerprint") != processing_fingerprint(r["filepath"], config)]
         with self._lock:
+            rows = self.conn.execute(
+                """SELECT filepath, processing_fingerprint FROM file_tasks
+                   WHERE date=? AND cam_index=? AND prescreen_status IN ('STATIC', 'SUSPICIOUS')""",
+                (date, cam_index),
+            ).fetchall()
+        # Verify every identity before changing any task in this day lease.
+        stale = [(path,) for path, saved in rows if saved != processing_fingerprint(path, config)]
+        if not stale:
+            return 0
+        with self._lock, self.conn:
             self.conn.executemany(
                 """UPDATE file_tasks
                    SET prescreen_status='PENDING', analysis_status='PENDING', retry_count=0
                    WHERE filepath=?""",
-                [(p,) for p in stale],
+                stale,
             )
-            if stale:
-                self.conn.executemany(
-                    """DELETE FROM segments
-                       WHERE file_id IN (SELECT id FROM file_tasks WHERE filepath=?)""",
-                    [(p,) for p in stale],
-                )
-                self.conn.execute(
-                    "UPDATE render_tasks SET status='PENDING' WHERE date=? AND cam_index=?",
-                    (date, cam_index),
-                )
-            self.conn.commit()
+            self.conn.executemany(
+                "DELETE FROM segments WHERE file_id=(SELECT id FROM file_tasks WHERE filepath=?)",
+                stale,
+            )
+            self.conn.execute(
+                "UPDATE render_tasks SET status='PENDING' WHERE date=? AND cam_index=?",
+                (date, cam_index),
+            )
         return len(stale)
 
     @property
@@ -244,15 +248,17 @@ class VlogDatabase:
     ) -> bool:
         with self._lock:
             try:
+                if self.conn.execute("SELECT 1 FROM file_tasks WHERE filepath=?", (str(filepath),)).fetchone():
+                    return False
                 identity = camera_key(filepath, cam_index)
                 # Serialize identity allocation across independent SQLite connections.
                 if not self.conn.in_transaction:
                     self.conn.execute("BEGIN IMMEDIATE")
                 cam_index = self._camera_index(identity, cam_index)
                 cursor = self.conn.execute(
-                    """INSERT OR IGNORE INTO file_tasks
+                    """INSERT INTO file_tasks
                        (filepath, cam_index, date, file_start_time, file_end_time, file_duration, camera_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(filepath) DO NOTHING""",
                     (str(filepath), cam_index, date, file_start_time, file_end_time, file_duration, identity),
                 )
                 self.conn.commit()
@@ -260,26 +266,20 @@ class VlogDatabase:
             except Exception as e:
                 logger.error("DB error in add_file_task for %s: %s", filepath, e)
                 self.conn.rollback()
-                return False
+                raise
 
     def set_prescreen_result(self, filepath: str, status: str, result_json: str = "", has_audio: int | None = None,
-                             error_msg: str | None = None):
+                             error_msg: str | None = None, *, fingerprint: str | None = None):
         with self._lock:
             try:
-                if has_audio is not None:
-                    self.conn.execute(
-                        """UPDATE file_tasks
-                           SET prescreen_status=?, prescreen_result=?, has_audio=?, error_msg=?, updated_at=datetime('now', 'localtime')
-                           WHERE filepath=? AND prescreen_status!='SKIPPED_EXCLUDED' AND analysis_status!='SKIPPED_EXCLUDED'""",
-                        (status, result_json, has_audio, error_msg, str(filepath)),
-                    )
-                else:
-                    self.conn.execute(
-                        """UPDATE file_tasks
-                           SET prescreen_status=?, prescreen_result=?, error_msg=?, updated_at=datetime('now', 'localtime')
-                           WHERE filepath=? AND prescreen_status!='SKIPPED_EXCLUDED' AND analysis_status!='SKIPPED_EXCLUDED'""",
-                        (status, result_json, error_msg, str(filepath)),
-                    )
+                self.conn.execute(
+                    """UPDATE file_tasks
+                       SET prescreen_status=?, prescreen_result=?, has_audio=COALESCE(?, has_audio),
+                           processing_fingerprint=COALESCE(?, processing_fingerprint),
+                           error_msg=?, updated_at=datetime('now', 'localtime')
+                       WHERE filepath=? AND prescreen_status!='SKIPPED_EXCLUDED' AND analysis_status!='SKIPPED_EXCLUDED'""",
+                    (status, result_json, has_audio, fingerprint, error_msg, str(filepath)),
+                )
                 self.conn.commit()
             except Exception as e:
                 logger.error("DB error in set_prescreen_result for %s: %s", filepath, e)
@@ -287,7 +287,7 @@ class VlogDatabase:
                 raise
 
     def set_analysis_result(self, filepath: str, status: str | list = "ANALYZED", segments: list | str = "",
-                            error_msg: str | None = None):
+                            error_msg: str | None = None, *, fingerprint: str | None = None):
         with self._lock:
             try:
                 import json
@@ -310,9 +310,10 @@ class VlogDatabase:
                 # 1. 更新 file_tasks 状态 (已剔除 analysis_segments)
                 updated = self.conn.execute(
                     """UPDATE file_tasks
-                       SET analysis_status=?, error_msg=?, updated_at=datetime('now', 'localtime')
+                       SET analysis_status=?, error_msg=?, processing_fingerprint=COALESCE(?, processing_fingerprint),
+                           updated_at=datetime('now', 'localtime')
                        WHERE filepath=? AND prescreen_status!='SKIPPED_EXCLUDED' AND analysis_status!='SKIPPED_EXCLUDED'""",
-                    (status, error_msg, str(filepath)),
+                    (status, error_msg, fingerprint, str(filepath)),
                 )
 
                 if updated.rowcount == 0:
@@ -567,6 +568,22 @@ class VlogDatabase:
             except Exception as e:
                 logger.error("DB error in get_file_task for %s: %s", filepath, e)
                 return None
+
+    def first_source_path(self, date: str, cam_index: int) -> str | None:
+        with self._lock:
+            row = self.conn.execute(
+                """SELECT filepath FROM file_tasks WHERE date=? AND cam_index=?
+                   ORDER BY file_start_time, id LIMIT 1""", (date, cam_index),
+            ).fetchone()
+            return row[0] if row else None
+
+    def source_totals(self, date: str, cam_index: int) -> sqlite3.Row:
+        with self._lock:
+            return self.conn.execute(
+                """SELECT COUNT(*) AS files, COALESCE(SUM(file_duration), 0) AS duration,
+                          COUNT(CASE WHEN prescreen_status IS NOT 'PENDING' THEN 1 END) AS screened
+                   FROM file_tasks WHERE date=? AND cam_index=?""", (date, cam_index),
+            ).fetchone()
 
     def get_all_file_tasks_for_date(
         self, date: str, cam_index: int, filepaths: list[str] | None = None,

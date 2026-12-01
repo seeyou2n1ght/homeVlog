@@ -9,6 +9,28 @@ import numpy as np
 
 logger = logging.getLogger("homevlog")
 
+_UINT8_BIN_VALUES = np.arange(256, dtype=np.float64)
+
+
+def _fast_frame_luma(luma_src: np.ndarray) -> float:
+    """Compute min(mean, median) brightness quickly via 4x4 histogram on uint8 images."""
+    if getattr(luma_src, "dtype", None) == np.uint8 and luma_src.size >= 4096 and luma_src.ndim >= 2:
+        sample = luma_src[::4, ::4]
+        hist = np.bincount(sample.ravel(), minlength=256)
+        n = int(sample.size)
+        mean_val = float(np.dot(hist, _UINT8_BIN_VALUES)) / n
+        cumsum = np.cumsum(hist)
+        mid = n // 2
+        if n & 1:
+            median_val = float(np.searchsorted(cumsum, mid + 1))
+        else:
+            median_val = 0.5 * (
+                float(np.searchsorted(cumsum, mid)) + float(np.searchsorted(cumsum, mid + 1))
+            )
+        return min(mean_val, median_val)
+    return float(np.minimum(np.mean(luma_src), np.median(luma_src)))
+
+
 class YoloVerifier:
     _model_lock = threading.Lock()
     _shared_model = None
@@ -166,7 +188,7 @@ class YoloVerifier:
                             luma_src = img
                         if img is None:
                             continue
-                        luma = float(np.minimum(np.mean(luma_src), np.median(luma_src)))
+                        luma = _fast_frame_luma(luma_src)
                         threshold = min(self.confidence, 0.15 if luma < 50 else 0.22 if luma < 100 else self.confidence)
                         if segments[i].max_energy >= 12.0:
                             threshold = min(threshold, max(0.22, self.confidence - 0.05))

@@ -83,12 +83,16 @@ def _resolve_canonical_path(p_str: str) -> Path:
     return Path(p_str).resolve()
 
 
+def _stat_identity(p: Path) -> list:
+    stat = p.stat()
+    return [str(p), stat.st_size, stat.st_mtime_ns]
+
+
 def file_identity(path: str | Path) -> list:
-    """Extract canonical path, file size, and modification timestamp without throwing on missing file."""
+    """Best-effort identity for render cache manifests."""
     p = _resolve_canonical_path(str(path))
     try:
-        stat = p.stat()
-        return [str(p), stat.st_size, stat.st_mtime_ns]
+        return _stat_identity(p)
     except OSError:
         return [str(p), None, None]
 
@@ -104,15 +108,30 @@ def processing_fingerprint(filepath: str | Path, config: dict) -> str:
     model = Path((selected.get("yolo") or {}).get("model_path", "models/yolo11m.pt"))
     if not model.is_absolute():
         model = PROJECT_ROOT / model
+    source_path = _resolve_canonical_path(str(filepath))
+    try:
+        source = _stat_identity(source_path)
+    except OSError as exc:
+        from src.core.utils import raise_if_storage_unavailable
+        raise_if_storage_unavailable(str(source_path), "reading analysis fingerprint", exc)
+        raise
+    model = _resolve_canonical_path(str(model))
+    try:
+        model_identity = _stat_identity(model)
+    except FileNotFoundError as exc:
+        # An absent optional model already has a stable representation in v5.
+        if getattr(exc, "winerror", None) not in (None, 2, 3):
+            raise  # Windows also maps missing network shares to FileNotFoundError.
+        model_identity = [str(model), None, None]
     payload = [
         2,
-        [file_identity(filepath)],
+        [source],
         "analysis-v5-ordered-prescreen-prior",
         "analysis",
         0,
         {},
         {},
         selected,
-        file_identity(model),
+        model_identity,
     ]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()

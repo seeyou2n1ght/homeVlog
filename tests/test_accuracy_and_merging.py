@@ -17,6 +17,42 @@ from src.algorithms.yolo_verifier import YoloVerifier
 from src.algorithms.filters import SpatialGridMotionFilter, AudioEnergyVAD
 
 
+def test_single_source_cli_uses_day_clock_and_effective_fps(tmp_path, monkeypatch, capsys):
+    from scripts import inspect_detection as tool
+    from types import SimpleNamespace
+
+    source = tmp_path / "00_20260601120000_20260601120006.mp4"
+    source.touch()
+    offset = 12 * 3600
+    labels = [{"time": offset + i, "is_motion": True, "energy": 0, "active_cells": 0}
+              for i in range(7)]
+
+    def analyze(path, *, start_offset, file_duration):
+        assert start_offset == offset and file_duration == 6
+        return labels, {}
+
+    def verify(path, segments, **kwargs):
+        assert kwargs["analysis_fps"] == 0.5 and kwargs["labels"] is labels
+        for segment in segments:
+            segment.avg_confidence = 0.9
+        return segments
+
+    config = {"yolo": {"enabled": True}}
+    monkeypatch.setattr(tool, "load_config", lambda **kwargs: config)
+    monkeypatch.setattr(tool, "get_duration", lambda path: 6)
+    monkeypatch.setattr(tool, "MotionDetector", lambda *args, **kwargs: SimpleNamespace(
+        analyze=analyze, decode_gpu="cpu", fps=5, last_perf={"effective_fps": 0.5}))
+    monkeypatch.setattr(tool, "YoloVerifier", lambda *args, **kwargs: SimpleNamespace(verify=verify))
+    monkeypatch.setattr(tool.sys, "argv", ["inspect_detection", str(source), "--gpu", "cpu",
+                                           "--outdir", str(tmp_path), "--csv"])
+    tool.main()
+    report = capsys.readouterr().out
+    assert "Before YOLO" in report and "After YOLO" in report
+    final = report.split("Final detailed-analysis segments", 1)[1]
+    assert "0.00s" in final and "6.00s PRESENCE" in final
+    assert (tmp_path / f"{source.stem}_labels.csv").read_text().splitlines()[1].startswith("0,0.00,")
+
+
 def test_temporal_events_survive_smoothing_yolo_rejection_and_audio_overlap():
     from src.algorithms.segment import refine_activity_segments
 
@@ -934,3 +970,82 @@ class TestRecognitionAccuracyFixes:
         vf = captured_cmds[0][captured_cmds[0].index("-vf") + 1]
         assert "hwdownload,format=nv12,scale=" in vf
         assert "scale_cuda=" not in vf
+
+    def test_decode_file_pyav_jpeg_encodes_yolo_candidates_and_enforces_budget(self, mock_config, monkeypatch):
+        from types import SimpleNamespace
+        import cv2
+        import src.stages.detector as detector_mod
+        from src.stages.detector import MotionDetector
+
+        bgr_frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        bgr_frame[60:300, 120:520] = (40, 140, 220)
+        gray_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+
+        class FakeReformatted:
+            def to_ndarray(self):
+                return bgr_frame
+
+        class FakeVideoFrame:
+            type = "video"
+            def reformat(self, width, height, format):
+                assert (width, height, format) == (640, 360, "bgr24")
+                return FakeReformatted()
+
+        class FakeContainer:
+            def __init__(self, count):
+                self._count = count
+                self.streams = SimpleNamespace(
+                    video=[SimpleNamespace(average_rate=1.0, thread_type=None)],
+                    audio=[],
+                )
+            def __enter__(self):
+                return self
+            def __exit__(self, exc_type, exc, tb):
+                return False
+            def decode(self, *streams):
+                for _ in range(self._count):
+                    yield FakeVideoFrame()
+
+        monkeypatch.setattr(detector_mod.av, "open", lambda *a, **kw: FakeContainer(120))
+        monkeypatch.setattr(detector_mod, "video_frame_to_gray", lambda _frame: gray_frame)
+
+        cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in mock_config.items()}
+        cfg.setdefault("detection", {}).update(
+            analysis_resolution="640x360",
+            analysis_fps=1.0,
+            analysis_fps_adaptive=False,
+            analysis_buffer_mb=256,
+        )
+        cfg.setdefault("audio_vad", {})["enabled"] = False
+        cfg.setdefault("yolo", {}).update(
+            enabled=True,
+            streaming_verify=True,
+            sample_fps=1.0,
+            max_frames_per_file=512,
+        )
+
+        # 120 x 640x360x3 raw BGR24 would be ~83 MiB (> 64 MiB budget); JPEG encoding stays well within budget.
+        det = MotionDetector(cfg, decode_gpu="cpu")
+        det._stream_motion = True
+        frames, yolo_buf, _, meta = det._decode_file_pyav("synthetic_long.mp4", file_duration=120.0)
+        assert meta["complete"] is True
+        assert meta["frames"] == 120
+        assert len(yolo_buf) == 120
+        sample = next(iter(yolo_buf.values()))
+        assert isinstance(sample, bytes)
+        decoded = cv2.imdecode(np.frombuffer(sample, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert decoded is not None and decoded.shape == (360, 640, 3)
+        assert sum(len(v) for v in yolo_buf.values()) < det.buffer_limit // 4
+
+        # Tight budget (~3 JPEG frames) must still reject overflow with MemoryError -> PROCESS_ERROR.
+        cfg_tight = {k: (dict(v) if isinstance(v, dict) else v) for k, v in cfg.items()}
+        cfg_tight["detection"] = dict(
+            cfg["detection"],
+            analysis_buffer_mb=(len(sample) * 3.5 * 4) / (1024 * 1024),
+        )
+        det_tight = MotionDetector(cfg_tight, decode_gpu="cpu")
+        det_tight._stream_motion = True
+        _, _, _, tight_meta = det_tight._decode_file_pyav("synthetic_long.mp4", file_duration=120.0)
+        assert tight_meta["complete"] is False
+        assert tight_meta["completion_reason"] == "PROCESS_ERROR"
+        assert "MemoryError: YOLO candidate budget exceeded" in tight_meta["completion_error"]

@@ -64,12 +64,12 @@ def test_checkpoint_timings_preserve_validation_failures(monkeypatch, failure):
 def test_final_audio_clock_uses_exact_samples_for_long_variable_frames(
         tmp_path, monkeypatch, kind, rate, frame_samples):
     import shutil
-    import av
+    import json
     import src.stages.timeline as timeline
     from src.hardware.ffmpeg import run_ffmpeg
 
-    if not shutil.which("ffmpeg"):
-        pytest.skip("FFmpeg required for AAC packet clock validation")
+    if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
+        pytest.skip("FFmpeg and ffprobe required for AAC packet clock validation")
     segments = [timeline.TimelineSegment("source", 0, 0, 10, "NIGHT_STATIONARY", 10),
                 timeline.TimelineSegment("source", 0, 10, 300, "DYNAMIC", 290)]
     if kind == "simple":
@@ -88,14 +88,24 @@ def test_final_audio_clock_uses_exact_samples_for_long_variable_frames(
         "-filter_complex", audio, "-map", "[a]", "-c:a", "aac", "-b:a", "96k", str(output),
     ], timeout=60)
     assert result.returncode == 0 and not result.timed_out, result.stderr_text[-2000:]
-    with av.open(str(output)) as container:
-        stream = container.streams.audio[0]
-        packets = [p for p in container.demux(stream) if p.size]
-        assert len(packets) > 12000  # Includes long-range clock rounding boundaries.
-        for index, packet in enumerate(packets):
-            assert packet.pts == packet.dts == (index - 1) * 1024
-        assert all(a.pts + a.duration == b.pts for a, b in zip(packets, packets[1:]))
-        assert packets[-1].pts + packets[-1].duration == stream.duration
+    probe = subprocess.run([
+        "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+        "stream=time_base,duration_ts:packet=pts,dts,duration:packet_side_data=side_data_type,discard_padding",
+        "-of", "json", str(output),
+    ], capture_output=True, check=True, timeout=30)
+    info = json.loads(probe.stdout)
+    stream, = info["streams"]
+    assert stream["time_base"] == f"1/{rate}"
+    packets = info["packets"]
+    assert len(packets) > 12000
+    for index, packet in enumerate(packets):
+        assert packet["pts"] == packet["dts"] == (index - 1) * 1024
+    assert all(a["pts"] + a["duration"] == b["pts"] for a, b in zip(packets, packets[1:]))
+    tail = packets[-1]
+    padding = sum(s["discard_padding"] for s in tail.get("side_data_list", [])
+                  if s["side_data_type"] == "Skip Samples")
+    assert 0 <= padding < tail["duration"]
+    assert tail["pts"] + tail["duration"] - padding == stream["duration_ts"]
 
 
 @pytest.mark.parametrize("offset,end", [(0, 45), (.7, 45), (0, 48)])
@@ -2347,6 +2357,37 @@ def test_concat_pending_reader_refuses_before_rewriting_retained_inputs(tmp_path
     encode.assert_not_called()
 
 
+def test_delivery_audit_requires_media_identity_and_frame_coverage(short_local_video, tmp_path, capsys):
+    import json
+    from scripts.verify_cold_run_audit import verify_delivery
+
+    video = short_local_video
+    stat = video.stat()
+    identity = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "frames": 120, "fps": 20}
+    mapping = {"status": "AVAILABLE", "planned_frames": 120, "fps": 20, "media_identity": identity,
+               "clock_validation": {"method": "packet_pts", "max_error_ticks": 1, "packets": 120}}
+    path = tmp_path / "delivery.meta.json"
+
+    def audit(ranges):
+        mapping["segments"] = [{"batch_index": batch, "output_start_frame": start, "output_end_frame": end}
+                               for batch, start, end in ranges]
+        path.write_text(json.dumps({"delivery_mapping": mapping, "skipped_sources": [],
+                                    "unavailable_source_ranges": []}), encoding="utf-8")
+        verify_delivery(path, video)
+
+    audit([(0, 0, 120)])
+    assert "0 continuous seams" in capsys.readouterr().out
+    audit([(0, 0, 60), (1, 60, 120)])
+    assert "1 continuous seams" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="coverage"):
+        audit([])
+    with pytest.raises(ValueError, match="range"):
+        audit([(0, 0, 60), (1, 61, 120)])
+    identity["mtime_ns"] -= 1
+    with pytest.raises(ValueError, match="identity"):
+        audit([(0, 0, 120)])
+
+
 def test_diagnostic_extract_frame_uses_managed_real_media(tmp_path):
     import shutil
     from scripts.inspect_detection import extract_frame
@@ -2806,4 +2847,240 @@ def test_cpu_nvenc_virtual_concat_uses_threads_and_grouped_audio(monkeypatch, tm
     assert res2 is not None
     assert captured["encoder"] == "cpu_nvenc"
     assert captured["audio_plan"] is not None
+
+
+def test_night_sparse_plan_rejects_high_fragmentation_mixed_timelines():
+    from src.stages.renderer import (
+        NIGHT_SPARSE_DUAL_MAX_SEGMENTS,
+        NIGHT_SPARSE_DUAL_MAX_SPANS,
+        build_night_sparse_plan,
+    )
+    from src.stages.timeline import TimelineSegment
+
+    # Exceeds span cap (13 sparse spans interleaved with dynamic segments)
+    many_spans = []
+    t = 0.0
+    for _ in range(NIGHT_SPARSE_DUAL_MAX_SPANS + 1):
+        many_spans.append(TimelineSegment("night.mp4", 0, t, t + 20.0, "NIGHT_STATIONARY", duration=20.0))
+        t += 20.0
+        many_spans.append(TimelineSegment("night.mp4", 0, t, t + 5.0, "DYNAMIC", duration=5.0))
+        t += 5.0
+    assert build_night_sparse_plan(many_spans, min_night_duration_s=16.0) is None
+
+    # Exceeds segment count cap with only 2 sparse spans
+    many_segs = [TimelineSegment("night.mp4", 0, 0.0, 200.0, "NIGHT_STATIONARY", duration=200.0)]
+    t = 200.0
+    for i in range(NIGHT_SPARSE_DUAL_MAX_SEGMENTS):
+        state = "DYNAMIC" if i % 2 == 0 else "NIGHT_STATIONARY"
+        many_segs.append(TimelineSegment("night.mp4", 0, t, t + 2.0, state, duration=2.0))
+        t += 2.0
+    assert build_night_sparse_plan(many_segs, min_night_duration_s=16.0) is None
+
+    # Pure sparse-only remains eligible regardless of span count
+    sparse_only = [
+        TimelineSegment("night.mp4", 0, i * 20.0, (i + 1) * 20.0, "NIGHT_STATIONARY", duration=20.0)
+        for i in range(NIGHT_SPARSE_DUAL_MAX_SPANS + 5)
+    ]
+    plan = build_night_sparse_plan(sparse_only, min_night_duration_s=16.0)
+    assert plan is not None and plan.has_dense is False
+
+
+@pytest.mark.parametrize("with_static", [False, True])
+def test_hierarchical_audio_matches_flat_audio_samples_and_frames(tmp_path, monkeypatch, with_static):
+    import shutil
+    from src.stages import timeline
+    from src.hardware.ffmpeg import run_ffmpeg
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg required for real clock/pixel/audio equivalence")
+    source = tmp_path / "hier.mkv"
+    gen = run_ffmpeg(
+        [
+            "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10:duration=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=30",
+            "-c:v", "libx264", "-crf", "0", "-c:a", "pcm_s16le", "-shortest", str(source),
+        ],
+        timeout=30,
+    )
+    assert gen.returncode == 0, gen.stderr_text[-1000:]
+
+    alt_state = "STATIC" if with_static else "NIGHT_STATIONARY"
+    segments = [
+        timeline.TimelineSegment(
+            str(source), 0, i * 1.0, (i + 1) * 1.0,
+            "DYNAMIC" if i % 2 == 0 else alt_state, 1.0,
+        )
+        for i in range(30)
+    ]
+    cfg = {
+        "render": {"speed_ramping_enabled": False},
+        "presence": {"night_speed_factor": 4.0},
+        "segment": {"min_static_display_duration": 0.5, "max_static_display_duration": 0.5},
+    }
+    kwargs = {
+        "rows": [{"filepath": str(source), "has_audio": 1}],
+        "output_fps": 20,
+        "output_width": 64,
+        "output_height": 64,
+        "scale_mode": "cpu",
+        "min_static_display_duration": 0.5,
+        "max_static_display_duration": 0.5,
+        "config": cfg,
+    }
+    optimized = timeline.build_concat_filter(segments, **kwargs)
+    assert "[achunk_0]" in optimized and "[achunk_1]" in optimized
+    with monkeypatch.context() as ctx:
+        ctx.setattr(timeline, "HIERARCHICAL_AUDIO_GROUP_SIZE", 9999)
+        flat = timeline.build_concat_filter(segments, **kwargs)
+    assert "[achunk_0]" not in flat
+
+    for idx, graph in enumerate((flat, optimized)):
+        script = tmp_path / f"g{idx}.txt"
+        script.write_text(graph, encoding="utf-8")
+        res = run_ffmpeg(
+            [
+                "-i", str(source), "-/filter_complex", str(script),
+                "-map", "[v]", "-c:v", "rawvideo", "-pix_fmt", "yuv420p", "-f", "framemd5", str(tmp_path / f"{idx}.frames"),
+                "-map", "[a]", "-c:a", "pcm_s16le", "-f", "hash", "-hash", "sha256", str(tmp_path / f"{idx}.audio"),
+            ],
+            timeout=60,
+        )
+        assert res.returncode == 0, res.stderr_text[-1000:]
+    assert (tmp_path / "0.frames").read_bytes() == (tmp_path / "1.frames").read_bytes()
+    assert (tmp_path / "0.audio").read_bytes() == (tmp_path / "1.audio").read_bytes()
+
+
+def test_stage_once_pinning_and_lru_eviction(tmp_path, monkeypatch):
+    import os
+    from src.stages import renderer
+
+    monkeypatch.setattr(renderer, "TEMP_DIR", tmp_path / "stage_root")
+    monkeypatch.setattr(renderer, "STAGING_MAX_CACHE_BYTES", 150)
+
+    s1 = tmp_path / "clip1.mp4"
+    s2 = tmp_path / "clip2.mp4"
+    s3 = tmp_path / "clip3.mp4"
+    s1.write_bytes(b"a" * 80)
+    s2.write_bytes(b"b" * 80)
+    s3.write_bytes(b"c" * 80)
+
+    p1 = renderer._stage_source_for_render(s1, pin=True, stage_label="analysis_stage")
+    assert p1 is not None and p1.is_file()
+    assert renderer.get_staged_source(s1) == p1
+
+    # Unpin s1 (keeping warm), pin s2; s1 should be evicted when s3 exceeds budget, while pinned s2 stays.
+    renderer.release_staged_source(p1, unlink_if_unpinned=False)
+    os.utime(p1, (1000, 1000))
+    p2 = renderer._stage_source_for_render(s2, pin=True, stage_label="analysis_stage")
+    assert p2 is not None and p2.is_file()
+
+    p3 = renderer._stage_source_for_render(s3, pin=True, stage_label="analysis_stage")
+    assert p3 is not None and p3.is_file()
+    assert not p1.exists()  # oldest unpinned evicted
+    assert p2.exists()      # pinned file protected
+
+    # Releasing p2 with double pin requires two releases before unlink
+    renderer.pin_staged_source(p2)
+    assert not renderer.release_staged_source(p2, unlink_if_unpinned=True)
+    assert p2.exists()
+    assert renderer.release_staged_source(p2, unlink_if_unpinned=True)
+    assert not p2.exists()
+    assert renderer.release_staged_source(p3, unlink_if_unpinned=True)
+    assert not p3.exists()
+
+
+def test_streaming_audio_preencoder_and_concat_fast_remux_and_fallback(tmp_path):
+    import av
+    import hashlib
+    import shutil
+    import numpy as np
+    from src.hardware.ffmpeg import run_ffmpeg
+    from src.stages.renderer import StreamingAudioConcatEncoder, concat_output_files
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg required for streaming audio concat test")
+
+    # Non-integer durations at 20fps + skipped batch index 1 + out-of-order submission (2 before 0)
+    specs = [(0, 1.35, 440), (2, 2.05, 880), (3, 0.75, 660)]
+    clips: list[tuple[int, Path]] = []
+    for idx, dur, freq in specs:
+        p = tmp_path / f"b{idx}.mp4"
+        res = run_ffmpeg(
+            [
+                "-f", "lavfi", "-i", f"testsrc2=size=160x90:rate=20:duration={dur}",
+                "-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000:duration={dur}",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0",
+                "-c:a", "aac", "-ac", "1", "-ar", "48000", "-b:a", "96k",
+                str(p),
+            ],
+            timeout=30,
+        )
+        assert res.returncode == 0, res.stderr_text[-500:]
+        clips.append((idx, p))
+
+    audio_cfg = {"codec": "aac", "concat_codec": "aac", "bitrate": "96k", "channels": 1}
+    enc = StreamingAudioConcatEncoder(tmp_path / "pre.m4a", audio_cfg=audio_cfg)
+    enc.start()
+    enc.submit(2, clips[1][1])       # out of order
+    enc.mark_skipped(1)              # skipped empty batch
+    enc.submit(0, clips[0][1])
+    enc.submit(3, clips[2][1])
+    pre_res = enc.finish(clips)
+    assert pre_res is not None
+    m4a_path, durs = pre_res
+    assert len(durs) == 3
+
+    out = tmp_path / "fast_joined.mp4"
+    timings = {}
+    with patch("src.core.config.load_config", side_effect=AssertionError("explicit audio_cfg must not reload config")):
+        ok = concat_output_files(
+            [p for _, p in clips],
+            out,
+            faststart=True,
+            durations=durs,
+            timings=timings,
+            audio_cfg=audio_cfg,
+            preencoded_audio=m4a_path,
+        )
+    assert ok
+    assert timings["preencoded_audio_used"] is True
+    assert timings["preencoded_audio_fallback"] is False
+
+    def _video_hashes(path: Path):
+        with av.open(str(path)) as c:
+            return [hashlib.sha256(f.to_ndarray().tobytes()).hexdigest() for f in c.decode(video=0)]
+
+    expected_hashes = [h for _, p in clips for h in _video_hashes(p)]
+    assert _video_hashes(out) == expected_hashes
+
+    with av.open(str(out)) as c:
+        vs, as_ = c.streams.video[0], c.streams.audio[0]
+        vd = float(vs.duration * vs.time_base)
+        ad = float(as_.duration * as_.time_base)
+        assert abs(vd - ad) <= 0.001
+        samples = np.concatenate([f.to_ndarray().ravel() for f in c.decode(audio=0)])
+    # Check 440Hz in clip 0 and 880Hz in clip 2
+    for s0, expected_freq in [(int(0.4 * 48000), 440), (int(2.0 * 48000), 880)]:
+        win = samples[s0:s0 + 24000]
+        freq = np.argmax(np.abs(np.fft.rfft(win))) * 2
+        assert abs(freq - expected_freq) <= 2
+
+    # Corrupted preencoded audio triggers transparent fallback to full audio re-encode
+    bad_m4a = tmp_path / "corrupt.m4a"
+    bad_m4a.write_bytes(b"not-a-valid-mp4-audio")
+    out_fb = tmp_path / "fallback_joined.mp4"
+    fb_timings = {}
+    assert concat_output_files(
+        [p for _, p in clips],
+        out_fb,
+        faststart=True,
+        durations=durs,
+        timings=fb_timings,
+        audio_cfg=audio_cfg,
+        preencoded_audio=bad_m4a,
+    )
+    assert fb_timings["preencoded_audio_used"] is False
+    assert fb_timings["preencoded_audio_fallback"] is True
+
+
 

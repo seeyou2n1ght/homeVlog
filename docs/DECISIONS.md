@@ -148,6 +148,10 @@ Superseded by: ADR xxxx
 | ADR 0088 | 分析并发度收敛、全解码渲染权重校准与中间批产物精简 | [ACTIVE] Accepted | 2026-11 | — |
 | ADR 0089 | 全彩 640×360 YOLO 管道直通、高精确率分段门控与长时静止对数封顶浓缩 | [ACTIVE] Accepted | 2026-11 | Evolves ADR 0001, ADR 0013, ADR 0019 |
 | ADR 0090 | CUDA 分析解码抗锯齿下采样统一与无视觉纯音频切片边界收紧 | [ACTIVE] Accepted | 2026-11 | Evolves ADR 0089 |
+| ADR 0091 | 批次发布与恢复共用计划帧时钟 | [ACTIVE] Accepted | 2026-11 | Evolves ADR 0004, ADR 0024 |
+| ADR 0092 | 按运行关联事件、批次与交付状态 | [ACTIVE] Accepted | 2026-11 | — |
+| ADR 0093 | 身份读取失败时保留分析结果 | [ACTIVE] Accepted | 2026-12 | — |
+| ADR 0094 | 分析-渲染共享有界暂存、音频读流取消对齐与流式预编码拼接 | [ACTIVE] Accepted | 2026-12 | Evolves ADR 0020, ADR 0081, ADR 0088 |
 
 ---
 
@@ -2015,6 +2019,8 @@ concat内部也保留原位置的临时MP4及ffconcat清单，不经失败归档
    - 将 `heavy_file_duration_s` 与 `steal_sublongest_max_duration` 统一设为 `1200.0s`，使 7 路精析 Worker 在 `1,826.3s ~ 1,912.2s`（极差 `85.9s`）内齐步收尾；
    - 将渲染入队 `effective_dyn_dur` 对齐为实际 `1x` 常速动态时长（无常速段时取 `min(60.0, active_source_duration)`），使 `qsv_0`、`nv_0`、`nv_1` 三路渲染器在 `2,054.86s ~ 2,060.00s`（极差仅 `5.14s`）内同步收尾，20260320 纯冷跑总耗时降至 **2,193.52 秒（36分33秒，40.73× 实时）**。
 
+2026-12-01 补充：粗扫采用同一 FFmpeg 调用的带序号时间戳逐帧处理，避免长片像素缓存随片长增长。无法确认帧与时间戳一一对应时回退全解码。正常和异常回退统一传递已取得的音频，沿用未知停止即中止的生命周期约定。
+
 ---
 
 ## ADR0086：关键帧视觉观测暂存与前源先验结算（2026-11-14）
@@ -2063,6 +2069,7 @@ concat内部也保留原位置的临时MP4及ffconcat清单，不经失败归档
    - 该权重使重型日间全解码批自动保留给 NVDEC/NVENC，`qsv_0` 专注快速 `virtual_concat` 与稀疏夜间批次（单批均耗 `8.47s`），渲染尾段从 `255.16s` 降至 `38.80s`（`-84.8%`）。
 3. **移除中间批产物冗余 `faststart` 并完善 `cpu_nvenc` 回退路径（`src/stages/renderer.py`）**：
    - 仅由最终拼接 `concat_output_files` 生成 `faststart` MOOV 前置，移除 `_run_batch_render_owned` 为临时 `batch_*.mp4` 执行的第二遍重封装 `-movflags +faststart`；
+   - 2026-12-01 校正交付入口后，单批成片保留原音视频包时钟并复制编码流，多批沿用接缝修复。已有交付无需重封装。
    - 为 `cpu_nvenc` 虚拟拼接解码分支补齐 `-threads` 参数注入，并在 `build_batch_render` 与 `_run_batch_render_owned` 中对齐 `cpu_nvenc` 分组音频资格。
 4. **已验证但明确不采纳的折中方向**：
    - 降采样 `yolo.imgsz=416`（改变 YOLO 检出与抑制数）、缩窄 Tier-2 `coalesce_gap`（Seek 重启增耗）、降低 `nv` 并发或用 `cpu_nvenc` 替代主路 `nv` 渲染，以及重新启用 `cpu_analysis_workers`。
@@ -2122,3 +2129,16 @@ concat内部也保留原位置的临时MP4及ffconcat清单，不经失败归档
 每次实际执行一个素材日和机位时分配一个 `run_id`。结构化事件与 perf 共用此标识，同日同机位的多次续跑可分别查询。生产值守可用 `uv run python scripts/analyze_perf.py --date 20260718 --cam 0 --batch 72` 查看批次，也可用 `--run-id` 定位单次运行。缺少该字段的历史 perf 单独展示。
 
 面板与文本心跳按批次编号统计本轮编码、复用、跳过和失败。取消时的保留数只包含本轮已确认的批次。最终拼接、时钟校验与元数据生成、交付提交各自显示；资产发布与数据库完成记录成功后显示已交付。显示状态仅用于观测，恢复仍以批次清单、媒体和数据库为准。
+
+## ADR0093：身份读取失败时保留分析结果（2026-12-01）
+
+重开某日机位前先核实所有待比较的源文件身份。任何身份读取失败均中止本次比较，保留预筛状态、分段与交付记录。全部读取成功后，在同一事务中重置确实过期的任务。可选模型缺失沿用已有指纹格式，权限或 I/O 故障向调用方传播。新生成的预筛与分析结果分别与对应指纹一起提交。
+
+## ADR0094：分析-渲染共享有界暂存、音频读流取消对齐与流式预编码拼接（2026-12-01）
+
+状态：Accepted。
+
+- **分析-渲染共享有界 NVMe 暂存（Stage-Once）**：开启 `render.local_staging_enabled` 且源文件可读时，分析入口将源切片顺序暂存至 `temp/staging/` 并以引用计数保护（默认缓存上限 8 GiB，优先 LRU 淘汰未固定旧文件，保留 2 GiB 本地磁盘裕度）；分析视频管道、音频管道、Tier-1 关键帧粗扫、Tier-2 窗口精析、元数据探针及后续批次渲染均复用同一本地副本，原始源路径继续作为数据库、指纹、字幕与日志身份；渲染完成（或 `--skip-render` / 分析失败）后在引用归零时自动清理。
+- **音频读流超时与主动取消对齐**：`_decode_audio_pipe()` 将 `cancel_event` 透传至 `run_ffmpeg()` 并与 `_join_audio_reader()` 共享一致超时上限（`max(120s, min(dur*0.5, 900s))`）；超时或中断时先主动终止子进程再确认退出，消除慢盘下 300s 误杀整日与后台孤儿读盘。
+- **最终拼接后台保序流式音频预编码**：单文件批次模式（`batch_max_files == 1`）且多批场景下，`StreamingAudioConcatEncoder` 随队首已验收批次的录制顺序，按视频时钟累计采样数将各批音轨连续编码为单路临时 AAC（受 `FFmpegProcessRegistry` 生命周期托管）；`concat_output_files()` 优先执行 `-c:v copy -c:a copy +faststart` 封装并走既有 `valid_video` 全接缝校验，任何缺序、中断或校验异常均自动无损回退至全量音频重编路径，不改变单批 `batch_*.mp4` 断点续跑契约。同时 `concat_output_files()` 显式接收调用方 `audio_cfg`，省略 `concat_codec` 时默认遵循原生 `codec`（`"aac"`）以避免 `aac_mf` 1024-sample 漂移。
+

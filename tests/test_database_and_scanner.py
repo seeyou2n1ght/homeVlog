@@ -212,6 +212,70 @@ def test_scan_failure_preserves_registered_files_and_can_resume(tmp_path, monkey
         db.close()
 
 
+def test_scan_database_failure_is_resumable_and_duplicates_do_not_write(tmp_path, monkeypatch):
+    import src.stages.scanner as scanner
+    monkeypatch.setattr(scanner, "load_config", lambda: {"recovery": {"scanner_freeze_minutes": 0}})
+    roots = [tmp_path / "first", tmp_path / "second"]
+    for root in roots:
+        root.mkdir()
+        (root / "00_20260901080000_20260901080500.mp4").touch()
+    db = VlogDatabase(tmp_path / "scan.db")
+    try:
+        db.conn.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON file_tasks
+                           WHEN (SELECT count(*) FROM file_tasks) = 1
+                           BEGIN SELECT RAISE(ABORT, 'registration failed'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match="registration failed"):
+            scan_directory(db, roots)
+        assert db.conn.execute("SELECT count(*) FROM file_tasks").fetchone()[0] == 1
+        db.conn.execute("DROP TRIGGER fail_second")
+        assert scan_directory(db, roots) == scanner.ScanResult(1, 1, 0)
+        writes = db.conn.total_changes
+        assert scan_directory(db, roots) == scanner.ScanResult(0, 2, 0)
+        assert db.conn.total_changes == writes
+        assert db.conn.execute("SELECT seq FROM sqlite_sequence WHERE name='file_tasks'").fetchone()[0] == 2
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("unreadable", ["source", "model"])
+def test_unverified_identity_preserves_day_until_retry(tmp_path, monkeypatch, unreadable):
+    from src.core.identity import processing_fingerprint
+    db = VlogDatabase(tmp_path / "identity.db")
+    date = "20260901"
+    model = tmp_path / "optional.pt"
+    config = {"yolo": {"model_path": str(model)}}
+    sources = [tmp_path / name for name in ("a.mp4", "b.mp4")]
+    try:
+        for source in sources:
+            source.write_bytes(b"source")
+            db.add_file_task(str(source), 0, date, date+"080000", date+"080100", 60)
+            db.set_prescreen_result(str(source), "SUSPICIOUS")
+            db.set_analysis_result(str(source), [{"start": 0, "end": 60, "state": "DYNAMIC"}])
+            db.set_processing_fingerprint(str(source), processing_fingerprint(source, config))
+        db.set_render_status(date, 0, "COMPLETED")
+        sources[0].write_bytes(b"changed source")
+        before = db.get_all_file_tasks_for_date(date, 0)
+        blocked = sources[1] if unreadable == "source" else model
+        original_stat = Path.stat
+        def denied(path, *args, **kwargs):
+            if path == blocked:
+                raise PermissionError("identity offline")
+            return original_stat(path, *args, **kwargs)
+        with monkeypatch.context() as context:
+            context.setattr(Path, "stat", denied)
+            with pytest.raises(PermissionError, match="identity offline"):
+                db.invalidate_stale_results(date, 0, config)
+        assert db.get_all_file_tasks_for_date(date, 0) == before
+        assert db.is_render_completed(date, 0)
+        assert db.invalidate_stale_results(date, 0, config) == 1
+        assert not db.is_render_completed(date, 0)
+        changed, retained = db.get_all_file_tasks_for_date(date, 0)
+        assert changed["segments"] == [] and changed["prescreen_status"] == "PENDING"
+        assert retained == before[1]
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize("freeze_minutes", [0, 10])
 def test_scan_only_reads_attributes_when_freeze_check_requires_them(tmp_path, monkeypatch, caplog, freeze_minutes):
     from contextlib import nullcontext
@@ -510,3 +574,152 @@ def test_exclusion_claim_and_late_worker_results_preserve_human_terminal_state(t
     finally:
         worker.close()
         reviewer.close()
+
+
+def test_legacy_database_rejected_before_schema_changes(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    legacy = sqlite3.connect(db_path)
+    try:
+        with legacy:
+            legacy.execute("CREATE TABLE file_tasks (analysis_segments TEXT)")
+            legacy.execute("INSERT INTO file_tasks VALUES ('[]')")
+    finally:
+        legacy.close()
+    original = db_path.read_bytes()
+    original_entries = set(tmp_path.iterdir())
+
+    with pytest.raises(RuntimeError, match="Back up and move the existing database"):
+        VlogDatabase(db_path)
+
+    assert db_path.read_bytes() == original
+    assert set(tmp_path.iterdir()) == original_entries
+
+
+def test_foreign_key_pragma_enabled(tmp_path):
+    """Verify PRAGMA foreign_keys is enabled (1) upon database connection."""
+    db_path = tmp_path / "test_fk_pragma.db"
+    db = VlogDatabase(db_path=db_path)
+    try:
+        row = db.conn.execute("PRAGMA foreign_keys;").fetchone()
+        assert row is not None
+        assert row[0] == 1, f"Expected PRAGMA foreign_keys to be 1, got {row[0]}"
+    finally:
+        db.close()
+
+
+def test_foreign_key_constraint_enforcement_on_insert(tmp_path):
+    """Verify inserting a segment with a non-existent file_id raises sqlite3.IntegrityError."""
+    db_path = tmp_path / "test_fk_enforce.db"
+    db = VlogDatabase(db_path=db_path)
+    try:
+        non_existent_file_id = 999999
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+            with db._lock:
+                db.conn.execute(
+                    """INSERT INTO segments (file_id, start_time, end_time, state)
+                       VALUES (?, ?, ?, ?)""",
+                    (non_existent_file_id, 0.0, 10.0, "DYNAMIC"),
+                )
+                db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_foreign_key_on_delete_cascade_segments(tmp_path):
+    """Verify deleting a file_tasks row automatically cascades and deletes all associated segments."""
+    db_path = tmp_path / "test_cascade.db"
+    db = VlogDatabase(db_path=db_path)
+    try:
+        filepath = "camera01_20261110_100000.mp4"
+        db.add_file_task(
+            filepath=filepath,
+            cam_index=0,
+            date="20261110",
+            file_start_time="20261110100000",
+            file_end_time="20261110100500",
+            file_duration=300.0,
+        )
+
+        segments_data = [
+            {"start_time": 0.0, "end_time": 10.0, "state": "DYNAMIC", "max_energy": 5.0, "avg_confidence": 0.9},
+            {"start_time": 10.0, "end_time": 30.0, "state": "STATIC", "max_energy": 0.1, "avg_confidence": 0.0},
+            {"start_time": 30.0, "end_time": 45.0, "state": "DYNAMIC", "max_energy": 7.2, "avg_confidence": 0.95},
+        ]
+        db.set_analysis_result(filepath, "ANALYZED", segments_data)
+
+        segments_before = db.get_segments_for_file(filepath)
+        assert len(segments_before) == 3
+        total_segs = db.conn.execute("SELECT count(*) FROM segments").fetchone()[0]
+        assert total_segs == 3
+
+        with db._lock:
+            db.conn.execute("DELETE FROM file_tasks WHERE filepath=?", (filepath,))
+            db.conn.commit()
+
+        total_segs_after = db.conn.execute("SELECT count(*) FROM segments").fetchone()[0]
+        assert total_segs_after == 0, f"Expected 0 segments after parent delete, found {total_segs_after}"
+        assert len(db.get_segments_for_file(filepath)) == 0
+    finally:
+        db.close()
+
+
+def test_foreign_key_cascade_scoped_to_deleted_file(tmp_path):
+    """Verify deleting one file_task only cascades its own segments, preserving other files' segments."""
+    db_path = tmp_path / "test_cascade_scoped.db"
+    db = VlogDatabase(db_path=db_path)
+    try:
+        f1 = "camera01_file1.mp4"
+        f2 = "camera01_file2.mp4"
+
+        db.add_file_task(f1, 0, "20261110", "20261110100000", "20261110100500", 300.0)
+        db.add_file_task(f2, 0, "20261110", "20261110100500", "20261110101000", 300.0)
+
+        db.set_analysis_result(f1, "ANALYZED", [
+            {"start_time": 0.0, "end_time": 15.0, "state": "DYNAMIC"},
+            {"start_time": 15.0, "end_time": 30.0, "state": "STATIC"},
+        ])
+        db.set_analysis_result(f2, "ANALYZED", [
+            {"start_time": 0.0, "end_time": 20.0, "state": "DYNAMIC"},
+        ])
+
+        assert db.conn.execute("SELECT count(*) FROM segments").fetchone()[0] == 3
+
+        with db._lock:
+            db.conn.execute("DELETE FROM file_tasks WHERE filepath=?", (f1,))
+            db.conn.commit()
+
+        assert len(db.get_segments_for_file(f1)) == 0
+        f2_segs = db.get_segments_for_file(f2)
+        assert len(f2_segs) == 1
+        assert f2_segs[0]["duration"] == 20.0
+        assert db.conn.execute("SELECT count(*) FROM segments").fetchone()[0] == 1
+    finally:
+        db.close()
+
+
+def test_foreign_key_persistence_across_reconnect(tmp_path):
+    """Verify foreign key enforcement and cascade delete persist across database reconnection."""
+    db_path = tmp_path / "test_reconnect.db"
+
+    db1 = VlogDatabase(db_path=db_path)
+    try:
+        fp = "clip_persistent.mp4"
+        db1.add_file_task(fp, 0, "20261110", "20261110100000", "20261110100500", 300.0)
+        db1.set_analysis_result(fp, "ANALYZED", [{"start_time": 0.0, "end_time": 10.0, "state": "DYNAMIC"}])
+        assert len(db1.get_segments_for_file(fp)) == 1
+    finally:
+        db1.close()
+
+    db2 = VlogDatabase(db_path=db_path)
+    try:
+        assert db2.conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+        with pytest.raises(sqlite3.IntegrityError):
+            db2.conn.execute(
+                "INSERT INTO segments (file_id, start_time, end_time, state) VALUES (8888, 0, 5, 'STATIC')"
+            )
+        with db2._lock:
+            db2.conn.execute("DELETE FROM file_tasks WHERE filepath=?", (fp,))
+            db2.conn.commit()
+        assert db2.conn.execute("SELECT count(*) FROM segments").fetchone()[0] == 0
+    finally:
+        db2.close()

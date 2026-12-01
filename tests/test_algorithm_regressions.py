@@ -657,3 +657,21 @@ def test_iframe_zero_decode_fast_path_and_strict_timeline_closure():
     assert abs(segments[0].start_time - start_offset) < 1e-3
     assert abs(segments[0].end_time - (start_offset + file_duration)) < 1e-3
     assert abs(segments[0].duration - file_duration) < 1e-3
+
+
+def test_main_fails_fast_when_ffmpeg_missing(monkeypatch, mock_config):
+    import main
+
+    printed = []
+    monkeypatch.setattr("sys.argv", ["main.py", "--no-tui"])
+    monkeypatch.setattr(main, "load_config", lambda *a, **kw: mock_config)
+    monkeypatch.setattr(main.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(main.console, "print", lambda *args, **kw: printed.append(" ".join(str(a) for a in args)))
+    monkeypatch.setattr(main, "run_pipeline", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("pipeline must not run")))
+
+    with pytest.raises(SystemExit) as exc:
+        main.main()
+
+    assert exc.value.code == 1
+    output = "\n".join(printed)
+    assert "ffmpeg" in output and "ffprobe" in output

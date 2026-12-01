@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -909,6 +910,89 @@ class GroupedAudioPlan:
 GROUPED_AUDIO_MIN_SEGMENTS = 180
 GROUPED_AUDIO_SEGMENTS = 48
 GROUPED_AUDIO_MAX_BYTES = 256 * 1024**2
+HIERARCHICAL_AUDIO_GROUP_SIZE = 24
+
+
+def _window_audio_group(
+    group_parts: list[str],
+    group_source_segments: list[TimelineSegment],
+    audio_token: str,
+    prefix: str,
+    out_label: str,
+    first_index: int,
+) -> tuple[str, bool]:
+    """Window one audio group to its source time range before splitting.
+
+    Preserves exact original PTS (no asetpts) so every inner atrim produces
+    bit-identical samples while avoiding cloning the full source audio stream.
+    """
+    body = ";".join(group_parts)
+    group_labels = "".join(f"[a{i}]" for i in range(first_index, first_index + len(group_parts)))
+    concat_part = f"{group_labels}concat=n={len(group_parts)}:v=0:a=1[{out_label}]"
+    refs = body.count(audio_token)
+    if refs == 0:
+        return f"{body};{concat_part}", False
+    min_start = min(seg.start_in_file for seg in group_source_segments)
+    win_end = max(seg.end_in_file for seg in group_source_segments) + 0.05
+    trim_expr = (
+        f"atrim=end={win_end:.3f}"
+        if min_start <= 0.05
+        else f"atrim=start={min_start - 0.05:.3f}:end={win_end:.3f}"
+    )
+    if refs == 1:
+        header = f"{audio_token}{trim_expr}[{prefix}_0]"
+    else:
+        split_labels = "".join(f"[{prefix}_{k}]" for k in range(refs))
+        header = f"{audio_token}{trim_expr},asplit={refs}{split_labels}"
+    next_idx = 0
+
+    def _replace(_match):
+        nonlocal next_idx
+        label = f"[{prefix}_{next_idx}]"
+        next_idx += 1
+        return label
+
+    rewritten = re.sub(re.escape(audio_token), _replace, body)
+    return f"{header};{rewritten};{concat_part}", True
+
+
+def _build_hierarchical_audio(
+    parts_a: list[str],
+    source_timeline: list[TimelineSegment],
+    audio_token: str,
+    *,
+    group_size: int = HIERARCHICAL_AUDIO_GROUP_SIZE,
+) -> list[str]:
+    """Build a two-level windowed audio tree ending in [a_tmp]."""
+    seg_count = len(parts_a)
+    if seg_count <= group_size:
+        audio_labels = "".join(f"[a{i}]" for i in range(seg_count))
+        return list(parts_a) + [f"{audio_labels}concat=n={seg_count}:v=0:a=1[a_tmp]"]
+    groups: list[tuple[str, bool]] = []
+    for gi, first in enumerate(range(0, seg_count, group_size)):
+        last = min(seg_count, first + group_size)
+        groups.append(
+            _window_audio_group(
+                parts_a[first:last],
+                source_timeline[first:last],
+                audio_token,
+                prefix=f"ag{gi}",
+                out_label=f"achunk_{gi}",
+                first_index=first,
+            )
+        )
+    audio_group_indices = [gi for gi, (_, uses_audio) in enumerate(groups) if uses_audio]
+    tree: list[str] = []
+    if len(audio_group_indices) > 1:
+        top_labels = "".join(f"[agt_{gi}]" for gi in audio_group_indices)
+        tree.append(f"{audio_token}asplit={len(audio_group_indices)}{top_labels}")
+    for gi, (group_graph, uses_audio) in enumerate(groups):
+        if uses_audio and len(audio_group_indices) > 1:
+            group_graph = group_graph.replace(audio_token, f"[agt_{gi}]", 1)
+        tree.append(group_graph)
+    top_concat = "".join(f"[achunk_{gi}]" for gi in range(len(groups)))
+    tree.append(f"{top_concat}concat=n={len(groups)}:v=0:a=1[a_tmp]")
+    return tree
 
 
 def build_concat_filter(
@@ -1165,6 +1249,7 @@ def build_concat_filter(
 
     parts_v: list[str] = []
     parts_a: list[str] = []
+    used_audio_indices: set[int] = set()
     seg_count = 0
 
     rows_dict = {r["filepath"]: r for r in (rows or [])}
@@ -1172,6 +1257,8 @@ def build_concat_filter(
     for i, seg in enumerate(timeline):
         idx = seg.input_index
         audio_idx = audio_input_index_override if audio_input_index_override is not None else (idx + audio_input_offset)
+        if input_has_audio.get(idx, False):
+            used_audio_indices.add(audio_idx)
         s = seg.start_in_file
         e = seg.end_in_file
         # Dense input has already been resampled to output_fps. FFmpeg rounds
@@ -1282,6 +1369,7 @@ def build_concat_filter(
     all_parts = scale_parts + parts_v + parts_a
     planned_frames = sum(round(duration * output_fps) for duration, _ in display_plans)
     planned_samples = round(planned_frames * audio_sample_rate / output_fps)
+    single_audio_token = f"[{next(iter(used_audio_indices))}:a]" if len(used_audio_indices) == 1 else None
     single_pass = _single_pass_dense_video(
         timeline, source_timeline, display_plans, scale_parts, output_fps, planned_frames,
         scale_mode=scale_mode, preselected_static=preselected_static, timecode_osd=timecode_osd,
@@ -1300,11 +1388,16 @@ def build_concat_filter(
                 and audio_sample_rate % int(output_fps) == 0
                 and planned_samples * 4 <= GROUPED_AUDIO_MAX_BYTES):
             groups = []
-            for first in range(0, seg_count, GROUPED_AUDIO_SEGMENTS):
+            for gi, first in enumerate(range(0, seg_count, GROUPED_AUDIO_SEGMENTS)):
                 last = min(seg_count, first + GROUPED_AUDIO_SEGMENTS)
-                group_labels = "".join(f"[a{i}]" for i in range(first, last))
-                group_filter = ";".join(parts_a[first:last] + [
-                    f"{group_labels}concat=n={last-first}:v=0:a=1[chunk]"])
+                group_filter, _ = _window_audio_group(
+                    parts_a[first:last],
+                    source_timeline[first:last],
+                    "[0:a]",
+                    prefix=f"ag{gi}",
+                    out_label="chunk",
+                    first_index=first,
+                )
                 samples = sum(round(duration * audio_sample_rate)
                               for duration, _ in display_plans[first:last])
                 groups.append((group_filter, samples))
@@ -1312,10 +1405,26 @@ def build_concat_filter(
             audio_groups_out.append(GroupedAudioPlan(
                 ";".join(single_pass), tuple(groups), "[1:a]" + final_audio,
                 audio_sample_rate, planned_samples))
-        return ";".join(single_pass + parts_a + [
-            f"{audio_labels}concat=n={seg_count}:v=0:a=1[a_tmp]",
-            "[a_tmp]" + final_audio,
-        ])
+        if single_audio_token is not None and seg_count > HIERARCHICAL_AUDIO_GROUP_SIZE:
+            audio_graph = _build_hierarchical_audio(parts_a, source_timeline, single_audio_token)
+        else:
+            audio_graph = parts_a + [f"{audio_labels}concat=n={seg_count}:v=0:a=1[a_tmp]"]
+        return ";".join(single_pass + audio_graph + ["[a_tmp]" + final_audio])
+    if single_audio_token is not None and seg_count > HIERARCHICAL_AUDIO_GROUP_SIZE:
+        v_labels = "".join(f"[v{i}]" for i in range(seg_count))
+        audio_graph = _build_hierarchical_audio(parts_a, source_timeline, single_audio_token)
+        return ";".join(
+            scale_parts
+            + parts_v
+            + [f"{v_labels}concat=n={seg_count}:v=1:a=0[v_tmp]"]
+            + audio_graph
+            + [
+                f"[v_tmp]tpad=stop_mode=clone:stop_duration={planned_frames/output_fps:.3f},"
+                f"fps={output_fps},trim=end_frame={planned_frames},setpts=PTS-STARTPTS[v]",
+                f"[a_tmp]aresample={audio_sample_rate}:async=1000:first_pts=0,"
+                f"apad,atrim=end_sample={planned_samples},asettb=1/{audio_sample_rate},asetpts=N[a]",
+            ]
+        )
     concat = (
         f"{';'.join(all_parts)};{labels}concat=n={seg_count}:v=1:a=1[v_tmp][a_tmp];"
         f"[v_tmp]tpad=stop_mode=clone:stop_duration={planned_frames/output_fps:.3f},"

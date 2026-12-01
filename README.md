@@ -33,8 +33,8 @@ uv run python main.py --help
 ## 正确性、资源与恢复
 
 - 关键帧预筛可能漏掉采样间隔内的短事件。采样不足、推理失败或阴性证据不足时，流水线会继续分析或保留动态区间。Vlog 不能替代原始录像。
-- 分析复用单次灰度解码与内存候选；时间轴、字幕及映射共用 `compute_display_plans()`。
-- 默认7个分析worker、NV作业预算2及QSV协同；硬件和I/O由共享调度器管理。预算不是显存或驱动会话上限保证。
+- 分析采用单遍 `yuvj420p`/灰度解码复用内存候选，开启本地暂存时在分析与渲染间共享有界 NVMe 副本；时间轴、字幕及映射共用 `compute_display_plans()`。
+- 默认 3 个分析 worker（1 CUDA + 2 QSV）、NV 作业预算 2 及 QSV 协同；硬件和 I/O 由共享调度器管理。预算不是显存或驱动会话上限保证。
 - 批次先写临时媒体并验证再原子发布；交付包括媒体、元数据、字幕和manifest。完成记录提交失败、中断或取消不得伪装成功。
 - `render_tasks.COMPLETED`为历史交付记录，普通运行不会因产物已移走而自动重做。备份交付时同时备份数据库；明确重做使用 `--force-render`。
 - `config/settings.yaml` 默认启用 `render.cleanup_batches_on_success: true`，交付成功后自动清理本次临时渲染批次；如需保留批次供调试或复用恢复，可设为 `false`。`--clean-temp` 会显式清理历史批次，只在确认不再需要恢复时使用。若需重析并重渲染已交付日期，需同时传入 `--reanalyze --force-render`。
@@ -42,7 +42,7 @@ uv run python main.py --help
 
 ## 维护与验证
 
-维护工具包括 `analyze_perf.py`（汇总性能日志）、`benchmark_day.py`（隔离运行冻结负载）、`verify_cold_run_audit.py`（核验已交付冷跑成片的事件与时长对齐）和 `inspect_detection.py`（单源诊断）。
+维护工具包括 `analyze_perf.py`（按完成状态解读性能日志）、`benchmark_day.py`（隔离运行冻结负载）、`verify_cold_run_audit.py`（核对交付时钟记录、当前媒体身份、输出帧覆盖与实际接缝）和 `inspect_detection.py`（展示单源精析各阶段分段；非标准文件名可用 `--start-offset` 指定距本地午夜的秒数，数字机位配置可用 `--cam-index` 指定）。
 
 ```powershell
 uv run ruff check main.py src scripts tests

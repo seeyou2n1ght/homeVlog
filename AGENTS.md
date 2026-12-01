@@ -1,12 +1,4 @@
-# AGENTS.md
-
-This file defines repository-level execution rules and routes coding agents to the authoritative project documentation.
-
-It is not a complete description of the implementation.
-
----
-
-## 1. Project Goals
+# HomeVlog
 
 HomeVlog processes long-duration surveillance and home video into condensed daily Vlogs.
 
@@ -19,10 +11,6 @@ When making engineering trade-offs, prioritize:
 5. implementation simplicity.
 
 The system is expected to tolerate NAS instability, damaged media, seek failures, interrupted execution, and heterogeneous hardware.
-
----
-
-## 2. Core Architecture Invariants
 
 These constraints apply across the repository unless explicitly replaced by a recorded architecture decision.
 
@@ -68,26 +56,6 @@ Rendered batches are transactional work units.
 
 Incomplete output must never be indistinguishable from valid completed output.
 
----
-
-## 3. Repository-Specific Constraints
-
-### Metadata
-
-`src/stages/scanner.py` must remain lightweight.
-
-Do not introduce blocking per-file media probing during directory scanning.
-
-Media metadata should be resolved lazily through the existing analysis pipeline and persisted.
-
-### Configuration
-
-Every user-facing key in `config/settings.yaml` must have real runtime semantics.
-
-Do not add configuration without wiring its behavior.
-
-Do not leave obsolete or unused configuration keys behind.
-
 ### Deterministic Algorithmic Condensation
 
 The final timeline is 100% derived from deterministic algorithmic classification, sensor metrics (motion energy, VAD, YOLO confidence), and configured condensation rules.
@@ -100,207 +68,18 @@ Optimize for end-to-end pipeline makespan rather than maximizing utilization of 
 
 Distinguish wall-clock time from aggregate worker time when evaluating performance.
 
----
-
-## 4. Module-Level Invariants
-
-Detailed subsystem contracts are documented in:
-
-```text
-docs/ARCHITECTURE.md
-```
-
-Examples include:
-
-- semaphore ownership and exactly-once release;
-- NVENC / NVDEC / QSV scheduling semantics;
-- FFmpeg registration and cleanup;
-- grayscale analysis-frame contract;
-- render-worker termination semantics;
-- atomic render batches and completion reconciliation;
-- timeline closure and source/display-time mapping;
-- adaptive analysis FPS;
-- in-memory intermediate frame analysis and zero disk-caching contract.
-
-Do not duplicate detailed implementation rules here unless they apply broadly across multiple subsystems.
-
----
-
-## 5. Project Documentation
-
-Repository documentation is authoritative for persistent project knowledge.
-
-### Architecture
-
-```text
-docs/ARCHITECTURE.md
-```
-
-Contains the current:
-
-- system architecture;
-- module boundaries;
-- pipeline and data flow;
-- data contracts;
-- concurrency model;
-- timeline contract;
-- subsystem invariants.
-
-Read the relevant section before structural or cross-module changes.
-
-### Project State
-
-```text
-docs/PROGRESS.md
-```
-
-Contains:
-
-- current goal;
-- work in progress;
-- known issues;
-- blockers;
-- recently completed work;
-- next high-priority actions.
-
-Read it at the start of non-trivial work.
-
-### Decisions
-
-```text
-docs/DECISIONS.md
-```
-
-Contains durable architectural and engineering decisions and their rationale.
-
-Create or update an ADR when changing:
-
-- architectural boundaries;
-- cross-stage data contracts;
-- concurrency or resource semantics;
-- persistence semantics;
-- pipeline behavior;
-- timeline semantics;
-- hardware scheduling model;
-- recovery or resumability semantics.
-
-Do not use ADRs for routine implementation details or parameter tuning.
-
-### Testing
-
-```text
-docs/TESTING.md
-```
-
-Contains:
-
-- verification strategy;
-- test organization;
-- environment requirements;
-- verification commands;
-- known test limitations.
-
-### Benchmarks
-
-```text
-docs/BENCHMARK.md
-```
-
-Contains reproducible:
-
-- performance baselines;
-- workload definitions;
-- hardware measurements;
-- optimization comparisons;
-- benchmark results.
-
-Do not create dated one-off benchmark documents unless explicitly required.
-
----
-
-## 6. Task Start Protocol
-
-For non-trivial repository work:
-
-1. Read this `AGENTS.md`.
-2. Read `docs/PROGRESS.md`.
-3. Identify the affected subsystem and task boundary.
-4. Read the relevant section of `docs/ARCHITECTURE.md`.
-5. Read relevant ADRs when the task touches an existing architectural decision.
-6. Inspect the smallest necessary code surface.
-7. Identify the verification path before changing code.
-
-Do not begin by reading the entire repository.
-
-Expand context only when dependencies, failures, or observed behavior require it.
-
----
-
-## 7. Change Discipline
-
-Work in independently understandable and verifiable units.
+## Scope and environment
 
 Avoid:
-
 - unrelated refactors during feature or bug-fix work;
 - opportunistic cleanup outside the affected subsystem;
-- duplicating existing abstractions;
 - bypassing scheduler, timeline, configuration, persistence, or lifecycle abstractions for local convenience.
 
-Before introducing a new abstraction or repository structure, verify that the same responsibility is not already implemented elsewhere.
-
 Preserve unrelated user modifications.
-
----
-
-## 8. Testing and Verification
 
 Use `uv` for the project environment and dependency execution.
 
 Do not replace the configured CUDA-enabled PyTorch environment with a CPU-only build unless explicitly required.
-
-Run the smallest relevant verification first.
-
-Repository-level verification:
-
-```bash
-uv run python -m pytest tests/
-```
-
-Compilation check:
-
-```bash
-uv run python -m compileall main.py src scripts
-```
-
-Compilation success is not sufficient evidence of behavioral correctness.
-
-Changes involving concurrency, FFmpeg, timeline semantics, resumability, persistence, or hardware scheduling require targeted behavioral verification defined in `docs/TESTING.md`.
-
----
-
-## 9. Test Organization
-
-Organize tests around stable subsystems or business behavior rather than individual bugs.
-
-Prefer extending existing suites for areas such as:
-
-- scanning and persistence;
-- analysis and detection;
-- timeline behavior;
-- rendering and FFmpeg;
-- hardware scheduling;
-- core algorithm regressions and synthetic E2E pipeline verification.
-
-Reusable fixtures, mock factories, and synthetic media helpers belong in shared test utilities such as `tests/conftest.py`.
-
-Do not create a dedicated test file for a single small regression when an appropriate subsystem suite already exists.
-
----
-
-## 10. Workspace Safety
-
-Before modifying or reverting a file with existing changes, inspect the current diff.
 
 Do not discard, overwrite, reset, stash, or revert unrelated user work.
 
@@ -308,58 +87,36 @@ If repository state is ambiguous, preserve the current state and diagnose before
 
 Agent transcripts or tool history may be used as recovery evidence, but they are not a substitute for Git-tracked project state.
 
----
+## Context routes
 
-## 11. Task Completion Protocol
+Repository documentation is authoritative for persistent project knowledge. Hooks inject relevant guidance for supported tool calls; when no injection is visible, use these routes. Do not load the entire architecture or decision history by default.
 
-Before declaring non-trivial work complete:
+| Task | Context |
+| --- | --- |
+| Non-trivial project work or current state | `docs/PROGRESS.md` |
+| Scanner or lazy metadata | `docs/ARCHITECTURE.md`: Metadata Contract; Agent guidance: metadata changes |
+| Configuration | `docs/ARCHITECTURE.md`: Configuration Contract; Agent guidance: configuration changes |
+| Analysis/prescreen, hardware scheduling, FFmpeg, timeline, rendering or persistence | Matching subsystem sections in `docs/ARCHITECTURE.md`; applicable dated ADRs in `docs/DECISIONS.md` |
+| Verification or writing tests | `docs/TESTING.md` (commands, behavioral evidence, fixtures and hardware limitations) |
+| Performance claim | `docs/BENCHMARK.md` (workload, machine and baseline); architecture Performance Measurement Contract |
+| Structural or cross-module change | `docs/ARCHITECTURE.md`: Architectural Change Boundary; Agent guidance: ADR boundaries; applicable ADRs |
+| Editing project documentation | `docs/ARCHITECTURE.md`: Agent guidance: documentation maintenance |
 
-1. Run the relevant verification.
-2. Confirm no known regression or incomplete intermediate state remains.
-3. Review whether `docs/PROGRESS.md` requires an update.
-4. Review whether current architecture or subsystem invariants changed.
-5. If so, update `docs/ARCHITECTURE.md`.
-6. If an important engineering decision was introduced or replaced, update `docs/DECISIONS.md`.
-7. If meaningful performance evidence changed, update `docs/BENCHMARK.md`.
-8. Evaluate whether the task exposed a reusable project-level rule or recurring failure pattern.
+Do not create dated one-off benchmark documents unless explicitly required.
+Do not duplicate detailed implementation rules here unless they apply broadly across multiple subsystems.
+
+On a new checkout, install local routing with `python scripts/install_agent_context.py --host codex` (or `agy` / `claude`). Review the Codex hook in the client.
+
+## Completion
+
+Affected behavior has relevant verification evidence; no known regression or incomplete intermediate state is left unreported. Report checks, failures and verification gaps. Current state belongs in `docs/PROGRESS.md`, changed architecture in `docs/ARCHITECTURE.md`, durable decisions in `docs/DECISIONS.md`, and changed performance evidence in `docs/BENCHMARK.md`.
 
 Do not update documentation merely to record that routine work occurred.
-
 Persist information that a future agent would otherwise have to rediscover.
+Recurring harness issues may be proposed; changes remain within the authorized scope.
 
----
+Identify the verification path before changing code.
 
-## 12. Documentation Discipline
+Before introducing a new abstraction or repository structure, verify that the same responsibility is not already implemented elsewhere.
 
-Documentation should be concise, factual, and maintained as persistent engineering context.
-
-Avoid:
-
-- duplicate architecture descriptions;
-- temporary investigation reports in `docs/`;
-- narrative development diaries;
-- stale configuration documentation;
-- implementation details duplicated across multiple files;
-- benchmark numbers copied into architecture documentation.
-
-Document responsibilities:
-
-```text
-AGENTS.md
-    Repository-wide execution rules and documentation routing
-
-docs/ARCHITECTURE.md
-    Current architecture and subsystem invariants
-
-docs/PROGRESS.md
-    Current project state
-
-docs/DECISIONS.md
-    Durable engineering decisions and rationale
-
-docs/TESTING.md
-    Verification strategy
-
-docs/BENCHMARK.md
-    Reproducible performance evidence
-```
+Before modifying or reverting a file with existing changes, inspect the current diff.

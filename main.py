@@ -14,6 +14,7 @@ Usage:
 """
 
 import logging
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -109,8 +110,8 @@ def main():
             groups = get_date_cam_groups(db)
             for d, cam in groups:
                 if cam not in cam_map:
-                    tasks = db.get_all_file_tasks_for_date(d, cam)
-                    s_dir = str(Path(tasks[0]["filepath"]).parent) if tasks else (input_dirs[0] if input_dirs else "")
+                    sample = db.first_source_path(d, cam)
+                    s_dir = str(Path(sample).parent) if sample else (input_dirs[0] if input_dirs else "")
                     cam_map[cam] = resolve_camera_ui_name(s_dir, cam_index=cam, config=config)
             print_status_table(db, camera_display_names=cam_map)
         finally:
@@ -183,16 +184,16 @@ def main():
                     cam_map = {}
                     group_stats = {}
                     for d, cam in groups:
-                        tasks = db.get_all_file_tasks_for_date(d, cam)
-                        s_dir = str(Path(tasks[0]["filepath"]).parent) if tasks else (input_dirs[0] if input_dirs else "")
                         if cam not in cam_map:
+                            sample = db.first_source_path(d, cam)
+                            s_dir = str(Path(sample).parent) if sample else (input_dirs[0] if input_dirs else "")
                             cam_map[cam] = resolve_camera_ui_name(s_dir, cam_index=cam, config=config)
-                        dur = sum(t.get("file_duration", 0.0) or 0.0 for t in tasks)
-                        done_c = sum(1 for t in tasks if t.get("prescreen_status") != "PENDING")
-                        st_tag = "[green]已就绪[/green]" if done_c == len(tasks) else f"[yellow]{done_c}/{len(tasks)}[/yellow]"
+                        totals = db.source_totals(d, cam)
+                        done_c, count = totals["screened"], totals["files"]
+                        st_tag = "[green]已就绪[/green]" if done_c == count else f"[yellow]{done_c}/{count}[/yellow]"
                         group_stats[(d, cam)] = {
-                            "total_files": len(tasks),
-                            "duration_s": dur,
+                            "total_files": count,
+                            "duration_s": totals["duration"],
                             "status_tag": st_tag,
                         }
                     console.print(f"[bold green]扫描入库完成:[/] 新增切片 {scan_res.added} 个, 跳过 {scan_res.skipped} 个 (共 {len(groups)} 个归档组)")
@@ -222,9 +223,9 @@ def main():
                 total_files_sum = 0
                 total_dur_sum = 0.0
                 for d, c in active_groups:
-                    t_list = db.get_all_file_tasks_for_date(d, c)
-                    total_files_sum += len(t_list)
-                    total_dur_sum += sum(t.get("file_duration", 0.0) or 0.0 for t in t_list)
+                    totals = db.source_totals(d, c)
+                    total_files_sum += totals["files"]
+                    total_dur_sum += totals["duration"]
 
                 table.add_row("📊 预计素材总量:", f"[bold green]{total_files_sum}[/] 个切片 (总计 [bold yellow]{total_dur_sum/3600:.2f}[/] 小时)")
                 panel = Panel(table, title="[bold blue]🔍 HomeVlog 规划预览 (Dry Run)[/bold blue]", border_style="bright_blue", padding=(1, 2))
@@ -234,6 +235,14 @@ def main():
             return
 
         # 7. 指定日期或日期范围批处理 (--date, --date-range, --days)
+        missing_bins = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
+        if missing_bins:
+            console.print(
+                f"[bold red]缺少必需依赖:[/] 未在环境变量 PATH 中找到 {', '.join(missing_bins)}。"
+                "请先安装 FFmpeg 并将其 bin 目录加入 PATH，再运行 `uv run python main.py --doctor` 确认环境就绪。"
+            )
+            sys.exit(1)
+
         if target_dates or args.cam is not None:
             cleanup_temp_artifacts()
             db = VlogDatabase()
@@ -254,8 +263,8 @@ def main():
                 dates_sorted = sorted(set(d for d, _ in active_groups))
                 camera_names = set()
                 for d, cam in active_groups:
-                    tasks = db.get_all_file_tasks_for_date(d, cam)
-                    sample_dir = str(Path(tasks[0]["filepath"]).parent) if tasks else ""
+                    sample = db.first_source_path(d, cam)
+                    sample_dir = str(Path(sample).parent) if sample else ""
                     camera_names.add(resolve_camera_ui_name(sample_dir, cam_index=cam, config=config))
                 cams_sorted = sorted(camera_names)
                 if len(active_groups) > 1:
