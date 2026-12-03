@@ -264,7 +264,9 @@ class VlogDatabase:
             if not inserted.rowcount:
                 return
             paths = [r["filepath"] for r in self.conn.execute(
-                "SELECT filepath FROM file_tasks WHERE date=? AND cam_index=?", key
+                """SELECT filepath FROM file_tasks WHERE date=? AND cam_index=?
+                   AND prescreen_status IS NOT 'SKIPPED_EXCLUDED'
+                   AND analysis_status IS NOT 'SKIPPED_EXCLUDED'""", key
             )]
             self._reset_analysis(paths)
 
@@ -953,6 +955,7 @@ class VlogDatabase:
         source_duration_s: float | None = None,
         config_hash: str | None = None,
         max_clock_error_ticks: int | None = None,
+        expected_sources: set[str] | None = None,
     ):
         with self._lock:
             if self._conn is None:
@@ -984,16 +987,19 @@ class VlogDatabase:
                         source_duration_s, config_hash, max_clock_error_ticks,
                     ),
                 )
+                if expected_sources is not None:
+                    # The UPSERT holds SQLite's writer lock through this check and commit.
+                    registered = {row["filepath"] for row in self.conn.execute(
+                        "SELECT filepath FROM file_tasks WHERE date=? AND cam_index=?", (date, cam_index)
+                    )}
+                    if registered != expected_sources:
+                        raise RuntimeError(
+                            f"Delivery source set changed for {date} cam{cam_index}: "
+                            f"added={len(registered - expected_sources)}, missing={len(expected_sources - registered)}"
+                        )
                 self.conn.commit()
-            except Exception as e:
-                if self._conn is None:
-                    return
-                logger.error("DB error in set_render_status: %s", e)
-                try:
-                    self.conn.rollback()
-                except Exception:
-                    pass
-
+            except BaseException:
+                self.conn.rollback()
                 raise
 
     def get_render_task(self, date: str, cam_index: int) -> dict | None:
@@ -1007,9 +1013,8 @@ class VlogDatabase:
             return dict(row) if row else None
 
     def get_all_render_tasks(self) -> dict[tuple[str, int], dict]:
+        # Older read-only archives have the same keys and fewer delivery summary columns.
         with self._lock:
-            if self._conn is None:
-                return {}
             rows = self.conn.execute("SELECT * FROM render_tasks").fetchall()
             return {(r["date"], r["cam_index"]): dict(r) for r in rows}
 
@@ -1027,7 +1032,7 @@ class VlogDatabase:
                 if self._conn is None:
                     return False
                 logger.error("DB error in is_render_completed: %s", e)
-                return False
+                raise
 
     def get_pending_file_count_for_date(self, date: str, cam_index: int) -> int:
         with self._lock:

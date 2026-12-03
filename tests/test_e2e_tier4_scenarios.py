@@ -42,7 +42,6 @@ def _configure_three_source_day(tmp_path, mock_config, monkeypatch):
     settings["recovery"]["min_disk_space_gb"] = 0
     settings["detection"].update(
         analysis_fps_adaptive=False,
-        analysis_early_term_enabled=False,
         analysis_resolution="128x128",
         prescreen_resolution="128x128",
     )
@@ -131,6 +130,47 @@ def test_batch_rejects_stale_analysis_and_preserves_failure_context(tmp_path, mo
         db.close()
 
 
+def test_concurrent_scan_at_delivery_retries_with_complete_source_set(tmp_path, mock_config, monkeypatch):
+    from contextlib import closing
+    from shutil import copyfile
+    from src.hardware import render_cache
+
+    _configure_three_source_day(tmp_path, mock_config, monkeypatch)
+    source = next((tmp_path / "mock_cam").rglob("*000000_*.mp4"))
+    late = source.with_name("00_20260901210000_20260901210002.mp4")
+    save = render_cache.save_manifest
+
+    def scan_after_promotion(output, fingerprint, **kwargs):
+        save(output, fingerprint, **kwargs)
+        if Path(output).name.startswith("DailyVlog_") and not late.exists():
+            copyfile(source, late)
+            with closing(VlogDatabase()) as scanner:
+                assert scanner.add_file_task(str(late), 0, "20260901", "20260901210000", "20260901210002", 2)
+
+    monkeypatch.setattr(render_cache, "save_manifest", scan_after_promotion)
+    with pytest.raises(SystemExit):
+        main.main()
+    with closing(VlogDatabase()) as db:
+        record = db.get_render_task("20260901", 0)
+        assert record["status"] == "FAILED"
+        assert "source set changed" in record["error_msg"]
+        assert db.get_file_task(str(late))["prescreen_status"] == "PENDING"
+    assert not list(core_config.OUTPUT_DIR.glob("DailyVlog_*.mp4"))
+    assert list(core_config.TEMP_DIR.glob("_batch*.mp4"))
+
+    main.main()
+    with closing(VlogDatabase()) as db:
+        record = db.get_render_task("20260901", 0)
+        assert record["status"] == "COMPLETED"
+        meta = json.loads(Path(record["output_file"]).with_suffix(".meta.json").read_text(encoding="utf-8"))
+        assert meta["metrics"]["total_source_files"] == 4
+        # Match on the recorded run ID even when the filename uses a timestamp.
+        reports = (json.loads(f.read_text(encoding="utf-8")) for f in core_config.LOGS_DIR.glob("perf/*.json"))
+        context = next(report["run_context"] for report in reports
+                       if report.get("run_context", {}).get("run_id") == record["last_run_id"])
+        assert record["config_hash"] == context["config_sha256"]
+
+
 def test_tier4_scenario_02_multicamera_interleaved_ingestion(tmp_path, mock_config, monkeypatch):
     """T4-02: Multi-Camera Interleaved Ingestion: Camera 1 and Camera 2 processed concurrently."""
     cam_root = tmp_path / "mock_multicam"
@@ -156,7 +196,6 @@ def test_tier4_scenario_02_multicamera_interleaved_ingestion(tmp_path, mock_conf
     settings["recovery"]["min_disk_space_gb"] = 0
     settings["detection"].update(
         analysis_fps_adaptive=False,
-        analysis_early_term_enabled=False,
         analysis_resolution="128x128",
         prescreen_resolution="128x128",
     )
@@ -207,7 +246,6 @@ def test_tier4_scenario_03_environmental_thunderstorm_and_flash(tmp_path, mock_c
     settings["recovery"]["min_disk_space_gb"] = 0
     settings["detection"].update(
         analysis_fps_adaptive=False,
-        analysis_early_term_enabled=False,
         analysis_resolution="128x128",
         prescreen_resolution="128x128",
         iframe_prescreen_enabled=True,
@@ -290,7 +328,6 @@ def test_tier4_scenario_04_intermittent_pet_micromotion_bursts(tmp_path, mock_co
     settings["recovery"]["min_disk_space_gb"] = 0
     settings["detection"].update(
         analysis_fps_adaptive=False,
-        analysis_early_term_enabled=False,
         analysis_resolution="128x128",
         prescreen_resolution="128x128",
         iframe_prescreen_enabled=True,
@@ -367,7 +404,6 @@ def test_tier4_scenario_05_night_giant_clearance_and_tail_stealing(tmp_path, moc
     settings["recovery"]["min_disk_space_gb"] = 0
     settings["detection"].update(
         analysis_fps_adaptive=False,
-        analysis_early_term_enabled=False,
         analysis_resolution="128x128",
         prescreen_resolution="128x128",
     )
@@ -426,7 +462,6 @@ def test_tier4_scenario_06_midstream_crash_and_idempotent_resume(tmp_path, mock_
     settings["recovery"]["min_disk_space_gb"] = 0
     settings["detection"].update(
         analysis_fps_adaptive=False,
-        analysis_early_term_enabled=False,
         analysis_resolution="128x128",
         prescreen_resolution="128x128",
     )
@@ -475,7 +510,6 @@ def test_tier4_scenario_07_dualgpu_heterogeneous_transcode_peak_backpressure(tmp
     settings["recovery"]["min_disk_space_gb"] = 0
     settings["detection"].update(
         analysis_fps_adaptive=False,
-        analysis_early_term_enabled=False,
         analysis_resolution="128x128",
         prescreen_resolution="128x128",
     )

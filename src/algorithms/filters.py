@@ -321,38 +321,6 @@ class SpatialGridMotionFilter:
         return effective_energy, is_motion, stats
 
 
-    def should_terminate_early(
-        self,
-        consecutive_static: int,
-        current_energy: float,
-        term_window: int = 50,
-        term_threshold: float = 0.8,
-    ) -> bool:
-        """Anti-Miss Early Termination Guard."""
-        if consecutive_static < term_window:
-            return False
-        if current_energy >= term_threshold:
-            return False
-        max_conf = float(np.max(self.confidence_grid))
-        if max_conf >= 0.05:
-            return False
-        return True
-
-    def can_early_terminate(
-        self,
-        consecutive_static: int,
-        term_window: int = 50,
-        current_energy: float = 0.0,
-        term_threshold: float = 0.8,
-    ) -> bool:
-        """Alias for should_terminate_early with flexible keyword argument ordering."""
-        return self.should_terminate_early(
-            consecutive_static=consecutive_static,
-            current_energy=current_energy,
-            term_window=term_window,
-            term_threshold=term_threshold,
-        )
-
 
 class AudioEnergyVAD:
     """In-Memory Short-Time RMS Energy Envelope Voice & Audio Activity Detector (VAD)."""

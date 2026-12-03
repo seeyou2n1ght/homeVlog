@@ -15,7 +15,7 @@ import av
 import cv2
 import numpy as np
 
-from src.core.utils import parse_res
+from src.core.utils import parse_res, runtime_temp_dir
 from src.hardware.scheduler import acquire_with_retry, VideoLease
 from src.hardware.ffmpeg import (
     run_ffmpeg, FFmpegProcessRegistry, MediaTerminationUnconfirmed,
@@ -322,7 +322,6 @@ class MotionDetector:
         frame_interval = dt
 
         from src.algorithms.motion_trace import MotionTrace
-        early_terminated = False
 
         # R3: Audio VAD event extraction if audio buffer provided
         audio_events: list[tuple[float, float, str]] = []
@@ -384,10 +383,7 @@ class MotionDetector:
 
         results = []
         for i, is_visual_motion in enumerate(smoothed):
-            if early_terminated and i == len(smoothed) - 1:
-                time_val = start_offset + file_duration
-            else:
-                time_val = start_offset + min(i * frame_interval, file_duration if file_duration > 0 else (len(smoothed) * frame_interval))
+            time_val = start_offset + min(i * frame_interval, file_duration if file_duration > 0 else len(smoothed) * frame_interval)
 
             # Multimodal Audio VAD check at time_val
             is_audio_active = False
@@ -461,7 +457,7 @@ class MotionDetector:
             "has_audio": 1 if audio_events or (audio_data is not None and audio_data.size > 0) else 0,
             "audio_events": audio_events,
             "vad_stats": vad_stats,
-            "early_terminated": early_terminated,
+            "early_terminated": False,
         }
         return results, meta
 
@@ -692,12 +688,9 @@ class MotionDetector:
         proc: subprocess.Popen | None = None
         watchdog_timer: threading.Timer | None = None
         timed_out = threading.Event()
-        from src.core.utils import TEMP_DIR
         pipe_key = f"pipe_decode_{Path(filepath).name}_{time.monotonic()}"
         safe_stem = Path(filepath).stem.replace(" ", "_")
-        runtime_dir = TEMP_DIR / "runtime"
-        runtime_dir.mkdir(parents=True, exist_ok=True)
-        err_log = runtime_dir / f".pipe_decode_{safe_stem}_{os.getpid()}_{threading.get_ident()}.log"
+        err_log = runtime_temp_dir() / f".pipe_decode_{safe_stem}_{os.getpid()}_{threading.get_ident()}.log"
         try:
             with open(err_log, "wb") as f_err:
                 try:
@@ -1244,10 +1237,7 @@ class MotionDetector:
 
         pipe_key = f"pipe_coarse_{Path(filepath).name}_{time.monotonic()}"
         safe_stem = Path(filepath).stem.replace(" ", "_")
-        from src.core.utils import TEMP_DIR
-        runtime_dir = TEMP_DIR / "runtime"
-        runtime_dir.mkdir(parents=True, exist_ok=True)
-        err_log = runtime_dir / f".pipe_coarse_{safe_stem}_{os.getpid()}_{threading.get_ident()}.log"
+        err_log = runtime_temp_dir() / f".pipe_coarse_{safe_stem}_{os.getpid()}_{threading.get_ident()}.log"
         watchdog_timeout = max(30.0, min(file_duration * 0.5, 120.0))
 
         proc = None
@@ -1598,11 +1588,8 @@ class MotionDetector:
         watchdog_timer = None
         timed_out = threading.Event()
         pipe_key = f"pipe_window_{Path(filepath).name}_{w_start:.1f}_{time.monotonic()}"
-        from src.core.utils import TEMP_DIR
         safe_stem = Path(filepath).stem.replace(" ", "_")
-        runtime_dir = TEMP_DIR / "runtime"
-        runtime_dir.mkdir(parents=True, exist_ok=True)
-        err_log = runtime_dir / f".pipe_win_{safe_stem}_{int(w_start)}_{os.getpid()}_{threading.get_ident()}.log"
+        err_log = runtime_temp_dir() / f".pipe_win_{safe_stem}_{int(w_start)}_{os.getpid()}_{threading.get_ident()}.log"
 
         frames_decoded = 0
         dt = 1.0 / effective_fps
@@ -2188,7 +2175,6 @@ class MotionDetector:
             decoded_frames, start_offset=start_offset, file_duration=file_duration,
             fps=effective_fps, audio_data=full_audio, audio_sample_rate=self.vad_sample_rate,
         )
-        early_term_any = False
         audio_events = frames_meta.get("audio_events", [])
         vad_stats = frames_meta.get("vad_stats", {})
 
@@ -2200,7 +2186,7 @@ class MotionDetector:
             "analysis_time": round(t_analysis_end - t_decode_end, 3),
             "frames": decode_meta.get("frames", len(decoded_frames)),
             "motion_ratio": round(motion_count / len(results), 3) if results else 0,
-            "early_term": early_term_any,
+            "early_term": False,
             "effective_fps": effective_fps,
             "has_audio": has_audio,
             "audio_events": len(audio_events),

@@ -2700,37 +2700,6 @@ def test_reader_process_state_contract():
     assert missing.get("missing") is True
 
 
-def test_source_identity_contract(tmp_path):
-    """Verify source_identity contract and exports."""
-    import os
-    import pytest
-    from src.core.identity import source_identity
-
-    # 1. Valid file
-    test_file = tmp_path / "valid.mp4"
-    test_file.write_bytes(b"content")
-    ident = source_identity(test_file)
-    assert isinstance(ident, list)
-    assert len(ident) == 3
-    assert ident[0] == os.path.normcase(str(test_file.resolve()))
-    assert ident[1] == len(b"content")
-    assert isinstance(ident[2], int)
-
-    # 2. Nonexistent file raises OSError
-    with pytest.raises(OSError):
-        source_identity(tmp_path / "nonexistent.mp4")
-
-    # 3. Empty file raises OSError
-    empty_file = tmp_path / "empty.mp4"
-    empty_file.write_bytes(b"")
-    with pytest.raises(OSError):
-        source_identity(empty_file)
-
-    # 4. Directory raises OSError
-    with pytest.raises(OSError):
-        source_identity(tmp_path)
-
-
 def test_night_sparse_plan_mixed_and_sparse_only():
     from src.stages.renderer import build_night_sparse_plan
     from src.stages.timeline import TimelineSegment
@@ -3046,7 +3015,7 @@ def test_stage_once_pinning_and_lru_eviction(tmp_path, monkeypatch):
     assert p2.exists()      # pinned file protected
 
     # Releasing p2 with double pin requires two releases before unlink
-    renderer.pin_staged_source(p2)
+    assert renderer.get_staged_source(s2, pin=True) == p2
     assert not renderer.release_staged_source(p2, unlink_if_unpinned=True)
     assert p2.exists()
     assert renderer.release_staged_source(p2, unlink_if_unpinned=True)

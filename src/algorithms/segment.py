@@ -1,4 +1,3 @@
-import json
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -575,49 +574,6 @@ def _filter_short(
 def merge_cross_file(segments: list[Segment], gap_tolerance: float = 0.5) -> list[Segment]:
     """Merge adjacent same-state segments across file boundaries."""
     return _merge_same_state(segments, gap_tolerance)
-
-
-def segments_to_json(segments: list[Segment]) -> str:
-    return json.dumps([
-        {
-            "start_time": s.start_time,
-            "end_time": s.end_time,
-            "state": s.state,
-            "source_file": s.source_file,
-            "file_start_offset": s.file_start_offset,
-            "max_energy": s.max_energy,
-            "avg_confidence": s.avg_confidence,
-            "needs_review": s.needs_review,
-            "review_reason": s.review_reason,
-        }
-        for s in segments
-    ])
-
-
-def segments_from_json(json_str: str) -> list[Segment]:
-    if not json_str:
-        return []
-    try:
-        data = json.loads(json_str)
-        if not isinstance(data, list):
-            return []
-        return [
-            Segment(
-                start_time=d["start_time"],
-                end_time=d["end_time"],
-                state=d["state"],
-                source_file=d.get("source_file"),
-                file_start_offset=d.get("file_start_offset", 0.0),
-                max_energy=d.get("max_energy", 0.0),
-                avg_confidence=d.get("avg_confidence", 0.0),
-                needs_review=bool(d.get("needs_review", False)),
-                review_reason=str(d.get("review_reason", "")),
-            )
-            for d in data
-            if isinstance(d, dict) and "start_time" in d and "end_time" in d and "state" in d
-        ]
-    except Exception:
-        return []
 
 
 def build_audio_gated_segments(

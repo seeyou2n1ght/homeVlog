@@ -2,13 +2,9 @@
 from functools import lru_cache
 import hashlib
 import json
-import logging
-import os
 from pathlib import Path, PureWindowsPath
 import re
 import time
-
-logger = logging.getLogger("homevlog")
 
 FILENAME_RE = re.compile(
     r"^(\d{2})_(\d{14})_(\d{14})\.mp4$"
@@ -67,15 +63,6 @@ def parse_filename(filename: str) -> dict | None:
         "start_ts": start_ts,
         "end_ts": end_ts,
     }
-
-
-def source_identity(filepath: str | Path) -> list:
-    """Extract canonical path, file size, and modification timestamp as a stable identity triple."""
-    path = Path(filepath)
-    stat = path.stat()
-    if not path.is_file() or stat.st_size <= 0:
-        raise OSError("Visual source is not a nonempty file")
-    return [os.path.normcase(str(path.resolve())), stat.st_size, stat.st_mtime_ns]
 
 
 @lru_cache(maxsize=2048)

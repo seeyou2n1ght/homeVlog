@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.core.utils import raise_if_storage_unavailable, InputStorageUnavailable
+from src.core.utils import raise_if_storage_unavailable, InputStorageUnavailable, runtime_temp_dir
 from src.core.run_observation import current_run
 from src.core.config import TEMP_DIR
 from src.hardware.scheduler import acquire_with_retry, VideoLease
@@ -648,16 +648,6 @@ def _cached_stage(staged: Path, expected_size: int, pin: bool) -> Path | None:
     if pin:
         _staging_pins[staged] = _staging_pins.get(staged, 0) + 1
     return staged
-
-
-def pin_staged_source(staged: Path | None) -> Path | None:
-    if staged is None:
-        return None
-    with _staging_registry_lock:
-        if staged.parent != TEMP_DIR / "staging" or not staged.is_file():
-            return None
-        _staging_pins[staged] = _staging_pins.get(staged, 0) + 1
-        return staged
 
 
 def release_staged_source(staged: Path | None, *, unlink_if_unpinned: bool = False) -> bool:
@@ -1336,8 +1326,7 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
         cmd += ["-init_hw_device", "qsv=qsv"]
     cmd += hwaccel_args
 
-    runtime_dir = TEMP_DIR / "runtime"
-    runtime_dir.mkdir(parents=True, exist_ok=True)
+    runtime_dir = runtime_temp_dir(TEMP_DIR)
     fc_script = runtime_dir / f"_fc_batch{batch_idx}_{date}_cam{cam_index}.txt"
     fc_script.write_text(filter_complex, encoding="utf-8")
     if encoder == "nv":

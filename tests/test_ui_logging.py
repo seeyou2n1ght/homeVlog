@@ -972,12 +972,34 @@ def test_cli_rejects_nonpositive_days_and_conflicting_dry_run_modes(cli_workspac
         ["main.py", "--dry-run", "--migrate-root", "A", "B"],
         ["main.py", "--dry-run", "--scan"],
         ["main.py", "--status", "--reanalyze"],
+        ["main.py", "--all"],
+        ["main.py", "--json"],
+        ["main.py", "--scan", "--json"],
     ):
         monkeypatch.setattr("sys.argv", bad_argv)
         with pytest.raises(SystemExit) as exc_info:
             w.cli.main()
         assert exc_info.value.code == 2
     assert list(w.db.conn.iterdump()) == before
+
+
+def test_archive_queries_surface_read_failure(cli_workspace):
+    import sqlite3
+    from src.ui import build_status_report, build_dry_run_plan
+
+    db = cli_workspace.db
+    db.set_render_status("20260901", 1, "COMPLETED")
+    def deny_render_read(action, table, column, schema, origin):
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and table == "render_tasks" else sqlite3.SQLITE_OK
+
+    db.conn.set_authorizer(deny_render_read)
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            build_status_report(db)
+        with pytest.raises(sqlite3.DatabaseError):
+            build_dry_run_plan(db, groups=[("20260901", 1)])
+    finally:
+        db.conn.set_authorizer(None)
 
 
 def test_cli_dry_run_and_status_keep_v0_db_untouched_and_handle_missing_db(tmp_path, monkeypatch, capsys):
@@ -1019,6 +1041,7 @@ def test_cli_dry_run_and_status_keep_v0_db_untouched_and_handle_missing_db(tmp_p
             CREATE INDEX idx_segments_file ON segments(file_id);
             INSERT INTO file_tasks (filepath, cam_index, date, file_start_time, file_end_time)
             VALUES ('clip.mp4', 0, '20261110', '20261110000000', '20261110000100');
+            INSERT INTO render_tasks (date, cam_index, status) VALUES ('20261110', 0, 'COMPLETED');
             PRAGMA user_version = 0;
             """
         )
@@ -1031,7 +1054,12 @@ def test_cli_dry_run_and_status_keep_v0_db_untouched_and_handle_missing_db(tmp_p
         monkeypatch.setattr("sys.argv", argv)
         cli.main()
         payload = json.loads(capsys.readouterr().out)
-        assert len(payload["groups"]) == 1
+        group, = payload["groups"]
+        assert group["render_status"] == "COMPLETED"
+        if "--dry-run" in argv:
+            assert group["action"] == "SKIP_COMPLETED"
+        else:
+            assert group["output_size_bytes"] is None
 
     check = sqlite3.connect(str(v0_db))
     try:

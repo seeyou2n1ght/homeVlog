@@ -107,7 +107,7 @@ def test_synthetic_cli_delivers_and_reuses_two_cameras(tmp_path, mock_config, mo
     settings["pipeline"]["render_gpu_policy"] = "cpu_only"
     settings["recovery"]["min_disk_space_gb"] = 0
     settings["detection"].update(
-        analysis_fps_adaptive=False, analysis_early_term_enabled=False,
+        analysis_fps_adaptive=False,
         analysis_resolution="128x128", prescreen_resolution="128x128",
     )
     settings["segment"].update(

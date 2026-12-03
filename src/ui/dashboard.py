@@ -360,29 +360,6 @@ def print_batch_summary_table(results: List[Dict[str, Any]]) -> None:
     console.print(table)
 
 
-def _fetch_render_tasks_map(db: Any) -> Dict[Tuple[str, int], Dict[str, Any]]:
-    """Load render_tasks rows tolerating both migrated and legacy schemas."""
-    render_tasks: Dict[Tuple[str, int], Dict[str, Any]] = {}
-    try:
-        r_rows = db.conn.execute(
-            """SELECT date, cam_index, status, output_file, error_msg,
-                      last_run_id, delivered_at, output_size_bytes,
-                      vlog_duration_s, source_duration_s, config_hash,
-                      max_clock_error_ticks
-               FROM render_tasks"""
-        ).fetchall()
-        for r in r_rows:
-            render_tasks[(r["date"], r["cam_index"])] = dict(r)
-    except Exception:
-        try:
-            r_rows = db.conn.execute("SELECT date, cam_index, status, output_file, error_msg FROM render_tasks").fetchall()
-            for r in r_rows:
-                render_tasks[(r["date"], r["cam_index"])] = dict(r)
-        except Exception:
-            pass
-    return render_tasks
-
-
 def build_status_report(
     db: Any,
     *,
@@ -429,7 +406,7 @@ def build_status_report(
 
     from src.core.database import pending_reanalysis_groups
     pending_reanalysis = pending_reanalysis_groups(db.conn)
-    render_tasks = _fetch_render_tasks_map(db)
+    render_tasks = db.get_all_render_tasks()
 
     fold = not show_all and dates is None and not only_failed and recent_days > 0
     recent = set(sorted({row["date"] for row in rows})[-recent_days:]) if fold else set()
@@ -683,7 +660,7 @@ def build_dry_run_plan(
     reanalyze: bool = False,
 ) -> Dict[str, Any]:
     """Compute a strictly read-only execution plan for the selected (date, cam) groups."""
-    render_tasks = _fetch_render_tasks_map(db)
+    render_tasks = db.get_all_render_tasks()
     blockers = db.reanalysis_blockers(groups, force_render) if reanalyze else set()
     plan_items: List[Dict[str, Any]] = []
     action_counts: Dict[str, int] = {}

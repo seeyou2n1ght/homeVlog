@@ -1,6 +1,4 @@
 import json
-import re
-import subprocess
 import time
 import threading
 from contextlib import contextmanager
@@ -21,19 +19,8 @@ class StageStats:
     # O(1) streaming scalar accumulators
     count: int = 0
     sum_cpu: float = 0.0
-    peak_cpu: float = 0.0
     sum_ram: float = 0.0
-    peak_ram: float = 0.0
     gpu_stats: list[dict[str, Any]] = field(default_factory=list)
-    # Backward-compatibility fallback fields
-    cpu_pct: list[float] = field(default_factory=list)
-    ram_pct: list[float] = field(default_factory=list)
-    gpu_load: list[list[int]] = field(default_factory=list)
-    gpu_mem: list[list[int]] = field(default_factory=list)
-    gpu_enc_load: list[list[int]] = field(default_factory=list)
-    gpu_dec_load: list[list[int]] = field(default_factory=list)
-    # Intel iGPU engine utilization: {"3D": [...], "Video Decode": [...], ...}
-    igpu_engine: dict[str, list[float]] = field(default_factory=dict)
 
     @property
     def duration(self) -> float:
@@ -41,18 +28,14 @@ class StageStats:
 
     @property
     def avg_cpu(self) -> float:
-        if self.count > 0:
+        if self.count:
             return round(self.sum_cpu / self.count, 1)
-        if self.cpu_pct:
-            return round(sum(self.cpu_pct) / len(self.cpu_pct), 1)
         return 0.0
 
     @property
     def avg_ram(self) -> float:
-        if self.count > 0:
+        if self.count:
             return round(self.sum_ram / self.count, 1)
-        if self.ram_pct:
-            return round(sum(self.ram_pct) / len(self.ram_pct), 1)
         return 0.0
 
     def record_sample(
@@ -63,16 +46,11 @@ class StageStats:
         mems: list[int] | None = None,
         encs: list[int] | None = None,
         decs: list[int] | None = None,
-        igpu: dict[str, float] | None = None,
     ) -> None:
         """Stream a single hardware sample in O(1) time and memory."""
         self.count += 1
         self.sum_cpu += cpu
-        if cpu > self.peak_cpu:
-            self.peak_cpu = cpu
         self.sum_ram += ram
-        if ram > self.peak_ram:
-            self.peak_ram = ram
         if loads:
             while len(self.gpu_stats) < len(loads):
                 self.gpu_stats.append({
@@ -88,9 +66,6 @@ class StageStats:
                     g["sum_enc"] += encs[i]
                 if decs and i < len(decs):
                     g["sum_dec"] += decs[i]
-        if igpu:
-            for eng, val in igpu.items():
-                self.igpu_engine.setdefault(eng, []).append(val)
 
     def gpu_summary(self, gpu_idx: int = 0) -> dict:
         """Summary for a specific GPU with zero-division protection."""
@@ -104,33 +79,12 @@ class StageStats:
                     "avg_enc": round(g["sum_enc"] / cnt, 1),
                     "avg_dec": round(g["sum_dec"] / cnt, 1),
                 }
-        if gpu_idx < len(self.gpu_load) and self.gpu_load[gpu_idx]:
-            loads = self.gpu_load[gpu_idx]
-            mems = self.gpu_mem[gpu_idx] if gpu_idx < len(self.gpu_mem) else []
-            enc = self.gpu_enc_load[gpu_idx] if gpu_idx < len(self.gpu_enc_load) else []
-            dec = self.gpu_dec_load[gpu_idx] if gpu_idx < len(self.gpu_dec_load) else []
-            return {
-                "avg_load": round(sum(loads) / len(loads), 1) if loads else 0.0,
-                "peak_mem_mb": int(max(mems)) if mems else 0,
-                "avg_enc": round(sum(enc) / len(enc), 1) if enc else 0.0,
-                "avg_dec": round(sum(dec) / len(dec), 1) if dec else 0.0,
-            }
         return {
             "avg_load": 0.0,
             "peak_mem_mb": 0,
             "avg_enc": 0.0,
             "avg_dec": 0.0,
         }
-
-    def igpu_summary(self) -> dict:
-        """Summary for Intel iGPU engines with zero-division protection."""
-        result = {}
-        for engine, samples in self.igpu_engine.items():
-            if samples:
-                result[engine] = round(sum(samples) / len(samples), 1)
-            else:
-                result[engine] = 0.0
-        return result
 
 
 class Monitor:
@@ -170,10 +124,6 @@ class Monitor:
             self._gpu_handles = []
         self._num_gpus = len(self._gpu_handles)
 
-        # Intel iGPU 采样: 消除同步 PowerShell / typeperf 探测开销 (<2ms 极速初始化)
-        self._igpu_counters: dict[str, str] = {}  # {"Video Decode": counter_path, ...}
-        self._igpu_available = False
-
     def _sample(self):
         cpu = psutil.cpu_percent(interval=None)
         ram = psutil.virtual_memory().percent
@@ -201,14 +151,6 @@ class Monitor:
             except Exception:
                 per_gpu_dec.append(0)
         return cpu, ram, per_gpu_load, per_gpu_mem, per_gpu_enc, per_gpu_dec
-
-    def _sample_igpu(self) -> dict[str, float]:
-        """Intel iGPU 采样已下线，直接返回空字典以根除高频 typeperf.exe 子进程派生。"""
-        return {}
-
-    def _ensure_gpu_lists(self, s: StageStats):
-        """Deprecated compatibility no-op; GPU stats are now dynamically sized in O(1)."""
-        pass
 
     def _poll_loop(self):
         while not self._stop_event.is_set():
@@ -257,16 +199,10 @@ class Monitor:
             with self._active_lock:
                 self._active_stages.discard(s)
             gpu0 = s.gpu_summary(0)
-            igpu = s.igpu_summary()
-            igpu_str = ""
-            if igpu:
-                parts = [f"{k}={v:.0f}%" for k, v in igpu.items()]
-                igpu_str = " | iGPU: " + " ".join(parts)
             logger.info(
-                "stage [%s] done in %.1fs, cpu=%.1f%% ram=%.1f%% gpu0: load=%d%% enc=%d%% dec=%d%% mem=%dMB%s",
+                "stage [%s] done in %.1fs, cpu=%.1f%% ram=%.1f%% gpu0: load=%d%% enc=%d%% dec=%d%% mem=%dMB",
                 name, s.duration, s.avg_cpu, s.avg_ram,
                 int(gpu0["avg_load"]), int(gpu0["avg_enc"]), int(gpu0["avg_dec"]), gpu0["peak_mem_mb"],
-                igpu_str,
             )
 
     def summary(self) -> str:
@@ -308,9 +244,6 @@ class Monitor:
             for i in range(self._num_gpus):
                 g = s.gpu_summary(i)
                 entry[f"gpu{i}"] = {k: round(v, 1) for k, v in g.items()}
-            igpu = s.igpu_summary()
-            if igpu:
-                entry["igpu"] = igpu
             result.append(entry)
         return result
 

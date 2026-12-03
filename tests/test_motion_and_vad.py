@@ -171,17 +171,6 @@ class TestTemporalSmoothingAndEarlyTerm:
         assert not is_motion
         assert stats["active_cells"] == 0
 
-    def test_can_early_terminate_keyword_signature(self):
-        """验证 can_early_terminate 别名及关键字传参兼容性。"""
-        grid_filter = SpatialGridMotionFilter(grid_rows=8, grid_cols=8)
-        can_term = grid_filter.can_early_terminate(
-            consecutive_static=60,
-            term_window=50,
-            current_energy=0.1,
-            term_threshold=0.8,
-        )
-        assert can_term is True
-
     def test_night_mode_baby_movement_sensitivity(self):
         """验证夜间红外模式下，允许局部单网格婴儿微动（翻身/踢被）被灵敏捕获。"""
         grid_filter = SpatialGridMotionFilter(grid_rows=8, grid_cols=8, base_noise_thresh=1.0)
@@ -319,7 +308,7 @@ class TestTruncatedMediaAndDegradation:
 
 
 
-def test_visual_features_reuse_one_decode_and_clear_after_incomplete_source(tmp_path,monkeypatch,mock_config):
+def test_analysis_decodes_once_and_rejects_incomplete_source(tmp_path,monkeypatch,mock_config):
     from src.stages.detector import MotionDetector
     path=tmp_path/"source.mp4";path.write_bytes(b"controlled source")
     detector=MotionDetector(mock_config,decode_gpu="cpu")

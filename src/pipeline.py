@@ -1832,11 +1832,9 @@ class StreamingOrchestrator:
         audio_preencoder = None
         if immediate_file_batches and len(ordered_files) >= 2:
             from src.stages.renderer import StreamingAudioConcatEncoder
-            from src.core.utils import TEMP_DIR
-            runtime_dir = TEMP_DIR / "runtime"
-            runtime_dir.mkdir(parents=True, exist_ok=True)
+            from src.core.utils import runtime_temp_dir
             audio_preencoder = StreamingAudioConcatEncoder(
-                runtime_dir / f".concat_audio_{self.date}_cam{self.cam_index}_{id(self)}.m4a",
+                runtime_temp_dir() / f".concat_audio_{self.date}_cam{self.cam_index}_{id(self)}.m4a",
                 audio_cfg=audio_cfg,
             )
             audio_preencoder.start()
@@ -2619,17 +2617,17 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
             elapsed_wall=time.monotonic() - t_start,
             db=db,
             config=config,
+            rows=task_rows,
             media_metrics=media_metrics,
             rendered_batch_by_file=orchestrator.rendered_batch_by_file,
         )
         if not assets_ok:
             return fail("required companion assets failed", "DELIVERY_COMPANION_FAILED")
         observation.set_phase("交付提交中")
-        final_rows = db.get_all_file_tasks_for_date(date, cam_index)
-        fingerprint = final_fingerprint(final_rows)
+        fingerprint = final_fingerprint(task_rows)
         with promote_vlog_assets(candidate, output_path, config,fingerprint=fingerprint,
                                  context={'role':'pipeline','date':date,'cam_index':cam_index}):
-            verify_analysis_inputs((r for r in final_rows if not is_skipped_source(r)), config)
+            verify_analysis_inputs((r for r in task_rows if not is_skipped_source(r)), config)
             save_manifest(output_path, fingerprint)
             delivered_size = media_metrics.get("size_bytes")
             if delivered_size is None and output_path.is_file():
@@ -2646,7 +2644,8 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
                 output_size_bytes=int(delivered_size) if delivered_size is not None else None,
                 vlog_duration_s=media_metrics.get("duration_s"),
                 source_duration_s=round(float(total_input_dur), 3),
-                config_hash=str(fingerprint)[:16] if fingerprint else None,
+                config_hash=run_context["config_sha256"],
+                expected_sources={row["filepath"] for row in task_rows},
                 max_clock_error_ticks=media_metrics.get("max_clock_error_ticks"),
             )
             if not db.is_render_completed(date, cam_index):

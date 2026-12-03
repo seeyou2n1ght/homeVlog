@@ -632,7 +632,6 @@ def _make_detector_closure(mock_config):
     from src.stages.detector import MotionDetector
     cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in mock_config.items()}
     det = cfg["detection"]
-    det["analysis_early_term_enabled"] = False  # 排除早停路径干扰
     det["audio_vad_enabled"] = False
     return MotionDetector(cfg, decode_gpu="qsv")
 

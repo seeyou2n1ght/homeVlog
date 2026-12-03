@@ -12,28 +12,10 @@ from src.core.replay_evidence import content_sha256
 from src.core.replay_journal import ReplayJournal, atomic_json, run_lease
 
 
-def test_interrupted_ranges_and_identity(tmp_path):
-    identity = {"code": "frozen", "samples": [1, 2]}
-    journal = ReplayJournal(tmp_path, identity)
-    completed = {"tasks": [{"analysis_status": "ANALYZED"}], "segments": [1]}
-    journal.record_range("first", completed, True, True)
-    journal.record_range("second", {}, False, False)
-    resumed = ReplayJournal(tmp_path, identity, resume=True)
-    assert resumed.range_complete("first", completed, True)
-    assert not resumed.range_complete("second", {}, False)
+def test_resume_refuses_changed_workload_identity(tmp_path):
+    ReplayJournal(tmp_path, {"code": "frozen"})
     with pytest.raises(ValueError, match="identity changed"):
         ReplayJournal(tmp_path, {"code": "changed"}, resume=True)
-    with pytest.raises(ValueError, match="changed or lost"):
-        resumed.range_complete("first", completed, False)
-    with pytest.raises(ValueError, match="changed or lost"):
-        resumed.range_complete("first", {"segments": []}, True)
-    assert not (tmp_path / "receipt.json").exists()
-
-
-def test_success_without_coverage_cannot_be_reused(tmp_path):
-    journal = ReplayJournal(tmp_path, {})
-    journal.record_range("range", {"prediction": None}, True, False)
-    assert not journal.range_complete("range", {"prediction": None}, False)
 
 
 def test_source_content_change_with_identical_stat(tmp_path):

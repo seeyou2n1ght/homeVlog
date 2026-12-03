@@ -84,6 +84,10 @@ def _validate_cli_combinations(parser, args) -> None:
         )
         if active
     ]
+    if args.show_all and not args.status:
+        parser.error("--all 需要与 --status 一起使用")
+    if args.as_json and not any((args.status, args.dry_run, args.doctor, args.exclude, args.migrate_root)):
+        parser.error("--json 需要指定支持 JSON 输出的命令")
     if args.cam is not None and not str(args.cam).strip():
         parser.error("机位标识不能为空")
     if len(standalone_modes) > 1:

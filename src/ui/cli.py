@@ -200,7 +200,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         dest="as_json",
-        help="以机器可读 JSON 格式输出（适用于 --status、--doctor、--dry-run）",
+        help="以机器可读 JSON 格式输出（适用于 --status、--doctor、--dry-run、--exclude、--migrate-root）",
     )
 
     # 4. 维护与缓存重置

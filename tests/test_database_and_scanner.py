@@ -1166,3 +1166,16 @@ def test_v1_upgrade_persists_interrupted_reanalysis_until_delivery(tmp_path):
         assert filter_failed_groups(db, [key]) == [key]
         db.finish_reanalysis(*key)
         assert filter_failed_groups(db, [key]) == []
+
+
+def test_reanalysis_preserves_manual_exclusion_and_reason(isolated_db):
+    db = isolated_db
+    for path in ("excluded.mp4", "retry.mp4"):
+        db.add_file_task(path, 0, "20260901", "20260901000000", "20260901000100", 60)
+        db.set_prescreen_result(path, "STATIC")
+    db.exclude_file_task("excluded.mp4", reason="damaged media")
+    db.begin_reanalysis("20260901", 0)
+    excluded = db.get_file_task("excluded.mp4")
+    assert excluded["prescreen_status"] == excluded["analysis_status"] == "SKIPPED_EXCLUDED"
+    assert excluded["error_msg"] == "damaged media"
+    assert db.get_file_task("retry.mp4")["prescreen_status"] == "PENDING"

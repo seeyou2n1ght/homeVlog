@@ -29,7 +29,7 @@ uv run python main.py --date 20260321 --cam 0 --no-tui
 | 只分析一个机位 | `--cam 0 --no-render`。机位也可用已登记的配置别名或 MAC 后缀 |
 | 继续失败组 | `--failed`。中断的重析可用原参数配合 `--failed --reanalyze` 继续 |
 | 重析并覆盖已交付组 | `--date 20260321 --cam 0 --reanalyze --force-render` |
-| 排除损坏原片 | `--exclude "Z:\cam\broken.mp4" --exclude-reason CORRUPT` |
+| 排除损坏原片 | `--exclude "Z:\cam\broken.mp4" --exclude-reason CORRUPT`。整日重析保留排除状态和原因 |
 | 迁移任务库中的源路径 | `--migrate-root "Z:\OldNas" "Y:\NewNas"`。另在配置中指定新扫描目录 |
 | 使用其他配置或输入目录 | `--config config/settings.yaml --input-dir D:\CameraBackup` |
 
@@ -38,7 +38,8 @@ uv run python main.py --date 20260321 --cam 0 --no-tui
 ## 恢复与验收
 
 - 数据库中的 `COMPLETED` 保留历史交付事实，移走成片后普通运行会跳过该组。归档时同时备份数据库和交付包。重析前可用 `--dry-run --reanalyze` 检查哪些组需要覆盖授权。
+- 交付提交前补录同日素材会中止本轮发布。重新运行该日期机位即可纳入新增素材，并复用仍通过校验的批次。完成记录提交后才登记的素材按历史交付规则处理，需 `--force-render` 才能纳入。
 - 中断后重新运行可复用通过校验的批次。默认成功交付后清理本轮批次，保留调试批次可设置 `render.cleanup_batches_on_success: false`。`--clean-temp` 会删除恢复用的批次。交付中断时保留 `.delivery_backup_*` 与恢复记录。
 - 独立核对成片用 `uv run python scripts/verify_cold_run_audit.py <YYYYMMDD>`。测试命令、适用范围和整日性能对照分别见[测试](docs/TESTING.md)和[性能记录](docs/BENCHMARK.md)。
 
-[当前状态与已知问题](docs/PROGRESS.md) · [架构与运行契约](docs/ARCHITECTURE.md) · [历史决策](docs/DECISIONS.md)
+[当前状态与验证范围](docs/PROGRESS.md) · [架构与运行契约](docs/ARCHITECTURE.md) · [历史决策](docs/DECISIONS.md)

@@ -427,11 +427,6 @@ class WorkStealingManager:
         with self._lock:
             self._vram_probe_fn = fn
 
-    def set_vram_info_fn(self, fn) -> None:
-        """设置显存信息探测函数（支持单元测试注入 Mock）。"""
-        with self._lock:
-            self._vram_info_fn = fn
-
     def set_vram_margin_probe_fn(self, fn) -> None:
         """设置显存裕度探测函数（支持单元测试注入 Mock）。"""
         with self._lock:
@@ -583,14 +578,6 @@ class WorkStealingManager:
             if not self.has_vram_margin(margin_mb):
                 return False
             return True
-
-    def can_steal_analysis_task(
-        self,
-        queue_size: int,
-        heavy_tasks_cleared: bool = True,
-    ) -> bool:
-        """Alias for can_worker_0_steal."""
-        return self.can_worker_0_steal(queue_size, heavy_tasks_cleared=heavy_tasks_cleared)
 
     def enable_cold_start_burst(self) -> None:
         """激活冷启动破冰模式：在渲染任务就绪前优先调用 NVDEC 协同解码冲刷队列。"""

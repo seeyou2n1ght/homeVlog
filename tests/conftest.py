@@ -129,9 +129,6 @@ def mock_config(temp_test_dir):
             "analysis_fps_adaptive": True,
             "analysis_fps_tiers": {"short": 5, "medium": 3, "long": 2},
             "analysis_fps_tier_thresholds": {"short_max": 120, "medium_max": 600},
-            "analysis_early_term_enabled": True,
-            "analysis_early_term_window": 20,
-            "analysis_early_term_threshold": 2.5,
             "motion_sensitivity": 1.0,
             "roi_crop": [0.1, 0.12, 0.8, 0.85],
             "min_motion_frames": 3,
@@ -291,46 +288,6 @@ def sample_segments():
             max_energy=0.8,
         ),
     ]
-
-
-@pytest.fixture
-def blocked_source_reader(tmp_path):
-    """Owned native pipe reads model metadata/decode stalls without changing NAS."""
-    import os
-    import subprocess
-    import sys
-    worker = tmp_path / 'blocked_reader.py'
-    worker.write_text('''import json, os, sys
-from pathlib import Path
-from src.core.identity import source_identity
-filepath=json.loads(sys.stdin.buffer.readline())
-if sys.argv[1]=='sampling':
-    print(json.dumps(['identity',source_identity(filepath)]),flush=True)
-    json.loads(sys.stdin.buffer.readline())
-Path(sys.argv[2]).write_text(str(os.getpid()))
-read_fd,write_fd=os.pipe()
-os.read(read_fd,1)
-''',encoding='utf-8')
-    owned=[]
-    def start(mode='metadata', ready=None):
-        environment=os.environ.copy()
-        environment['PYTHONPATH']=str(Path(__file__).resolve().parents[1])
-        executable=sys.executable
-        if os.name=='nt' and sys.prefix!=sys.base_prefix:
-            executable=sys._base_executable;environment['__PYVENV_LAUNCHER__']=sys.executable
-        process=subprocess.Popen([executable,str(worker),mode,str(ready or tmp_path/'reader.ready')],
-                                 env=environment,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-        owned.append(process)
-        return process
-    start.worker=worker
-    start.ready=tmp_path/'reader.ready'
-    start.owned=owned
-    yield start
-    for process in owned:
-        if process.poll() is None:process.kill()
-        process.wait(timeout=5)
-        for stream in (process.stdin,process.stdout,process.stderr):
-            if stream:stream.close()
 
 
 @pytest.fixture

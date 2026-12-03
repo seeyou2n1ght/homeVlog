@@ -1285,13 +1285,13 @@ def test_batch_disk_stop_preserves_delivery_and_reports_remaining(tmp_path, monk
 
 @pytest.mark.parametrize("state", ["PRESENCE", "NIGHT_STATIONARY", "MICRO_MOTION"])
 def test_cached_active_states_keep_fresh_queue_weight(tmp_path, state):
-    from src.algorithms.segment import Segment, segments_to_json
+    from src.algorithms.segment import Segment
     from src.hardware.scheduler import DualEndedBatchQueue
     db = VlogDatabase(tmp_path / "weights.db")
     fp = "night.mp4"
     db.add_file_task(fp, 0, "20260901", "20260901000000", "20260901000100", 60)
     db.set_prescreen_result(fp, "SUSPICIOUS")
-    db.set_analysis_result(fp, "ANALYZED", segments_to_json([Segment(0, 60, state, fp)]))
+    db.set_analysis_result(fp, "ANALYZED", [Segment(0, 60, state, fp)])
     config = {"pipeline": {"render_start_delay": 0, "render_gpu_policy": "nv_only"},
               "render": {"batch_max_files": 1, "max_concurrency": 1, "local_staging_enabled": False}}
     orch = StreamingOrchestrator(db, "20260901", 0, config, dashboard_enabled=False)

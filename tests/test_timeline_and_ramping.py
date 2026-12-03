@@ -15,8 +15,6 @@ from src.algorithms.segment import (
     build_segments,
     split_segments_at_file_boundaries,
     merge_cross_file,
-    segments_to_json,
-    segments_from_json,
 )
 from src.stages.timeline import (
     TimelineSegment,
@@ -158,15 +156,6 @@ class TestSegmentClusteringAndSmoothing:
         assert len(merged) == 1
         assert merged[0].start_time == 0.0
         assert merged[0].end_time == 20.0
-
-    def test_json_roundtrip_serialization(self):
-        orig = [Segment(start_time=1.5, end_time=6.5, state="DYNAMIC", source_file="clip.mp4", file_start_offset=0.0)]
-        js = segments_to_json(orig)
-        recovered = segments_from_json(js)
-        assert len(recovered) == 1
-        assert recovered[0].start_time == 1.5
-        assert recovered[0].end_time == 6.5
-        assert recovered[0].state == "DYNAMIC"
 
 
 class TestSpeedRampingMathInvariants:
