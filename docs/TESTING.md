@@ -1,61 +1,29 @@
 # 测试与验收
 
-测试围绕纯命令行流水线组织。核心算法回归位于 `tests/test_algorithm_regressions.py`，当前验收状态见 [PROGRESS](PROGRESS.md)。
-
 ## 执行
 
-先运行受影响的专项，再做一次全库回归。沿用 uv 配置的 PyTorch 环境。
+先运行受影响子系统的专项。阶段提交涉及多个子系统时，再运行一次全库。沿用 uv 锁定的 PyTorch 环境。
 
 ```powershell
 uv run ruff check main.py src scripts tests
-uv run python -m compileall main.py src scripts tests
-uv run python -m pytest tests/ -v --durations=10
+uv run python -m compileall -q main.py src scripts tests
+uv run python -m pytest tests/ -q --durations=10
 ```
 
-`tests/conftest.py` 将数据库、成片、批次和日志放在测试临时目录。真实媒体测试依赖 FFmpeg。合成流程通过 `pipeline.render_gpu_policy: cpu_only` 在无 GPU 环境运行。GPU 专项须显式开启 `HOMEVLOG_HARDWARE_TESTS`。
-
-| 范围 | 验证行为 |
-| --- | --- |
-| 扫描与持久化 | 懒解析、完整发现、零字节与不可访问区分、失败恢复、历史事实表与生产分析隔离 |
-| 分析与预筛 | 灰度合同、迟到短事件、完成度、保守阴性、未知停止不得启动第二读者 |
-| 时间轴 | 共享展示计划、整数帧与样本时钟、精确源区间、确定性浓缩 |
-| 并发与生命周期 | 许可恰好归还一次，未知停止保留许可，进程和线程终态，跨日期认领 |
-| 渲染与恢复 | 软件 FFmpeg 像素、时钟、音频和接缝，失败及取消不标完成，交付回滚与骤停恢复 |
-| 合成端到端 | 多机位扫描、动静判定、软件渲染、伴生资产、遥测和重复运行复用 |
-
-合成素材用于验证流程合同。识别准确率、主观质量、真实 SMB 故障和全天硬件性能分别需要相应的实测证据。真实机先运行 `uv run python main.py --doctor`，全冷跑交付后运行 `uv run python scripts/verify_cold_run_audit.py <YYYYMMDD>` 核对交付时记录的包时钟上限与当前 MP4 身份，复核输出帧覆盖、流帧数和接缝连续性，再按 [BENCHMARK](BENCHMARK.md) 的负载和口径测量。架构决策见 [ADR0082](DECISIONS.md) 至 [ADR0094](DECISIONS.md)。
-
-## Repository verification entrypoints
-
-Repository-level verification:
-
-```bash
-uv run python -m pytest tests/
-```
-
-Compilation check:
-
-```bash
-uv run python -m compileall main.py src scripts
-```
+在具备对应硬件的 PowerShell 会话中设置 `$env:HOMEVLOG_HARDWARE_TESTS = '1'` 后执行测试，即可包含硬件专项。合成端到端测试使用软件 FFmpeg，数据库、媒体、批次和遥测由 `tests/conftest.py` 隔离到临时目录。
 
 ## Behavioral verification requirement
 
-Changes involving concurrency, FFmpeg, timeline semantics, resumability, persistence, or hardware scheduling require targeted behavioral verification defined in `docs/TESTING.md`.
+并发、FFmpeg、时间轴、恢复、持久化和硬件调度变更须验证对应的运行行为。优先扩展现有子系统测试，共用夹具和合成媒体。
 
-## Test organization
+| 范围 | 需要观察的结果 |
+| --- | --- |
+| 扫描与持久化 | 目录中断后保留已提交批次，重复扫描去重，零字节与访问失败分别处理 |
+| 预筛与精析 | 灰度取值、迟到短事件、解码完成度、前片依赖与换源失效 |
+| 时间轴与渲染 | 共享展示计划、整数帧与采样时钟、真实声音起止、叠字和实际批次接缝 |
+| 并发与恢复 | 许可恰好归还一次，终止未确认时保留租约，失败或中断后可恢复批次和交付包 |
+| 合成端到端 | 多机位扫描、动静判定、软件编码、伴生资产、遥测与重跑复用 |
 
-Organize tests around stable subsystems or business behavior rather than individual bugs.
+## 实机交付
 
-Prefer extending existing suites for areas such as:
-
-- scanning and persistence;
-- analysis and detection;
-- timeline behavior;
-- rendering and FFmpeg;
-- hardware scheduling;
-- core algorithm regressions and synthetic E2E pipeline verification.
-
-Reusable fixtures, mock factories, and synthetic media helpers belong in shared test utilities such as `tests/conftest.py`.
-
-Do not create a dedicated test file for a single small regression when an appropriate subsystem suite already exists.
+新主机或驱动变更后先执行 `uv run python main.py --doctor`。整日交付后用 `uv run python scripts/verify_cold_run_audit.py <YYYYMMDD>` 核对媒体身份、交付时的包时钟记录、输出帧覆盖和实际接缝。整日耗时需固定输入、配置与缓存条件；识别质量和真实 SMB 故障恢复各需对应的实测证据。[性能测量与历史基线](BENCHMARK.md)

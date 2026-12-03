@@ -18,6 +18,7 @@ from src.core.identity import (
 )
 
 logger = logging.getLogger("homevlog")
+SCAN_BATCH_SIZE = 256
 
 
 def resolve_camera_identity(dir_path: str, cam_index: int = 0, config: dict | None = None) -> tuple[str, str]:
@@ -180,6 +181,7 @@ def scan_directory(
                 enumeration_s = 0.0
                 first_entry_s = None
                 entry_count = 0
+                pending_batch: list[dict] = []
                 with os.scandir(target_dir) as entries:
                     for entry in entries:
                         arrived = time.monotonic()
@@ -230,27 +232,34 @@ def scan_directory(
                                         continue
 
                             duration = info["end_ts"] - info["start_ts"]
-                            progress.update(f"登记文件 {entry.path}", total_added + total_skipped + total_frozen)
-                            ok = db.add_file_task(
-                                filepath=entry.path,
-                                cam_index=info["cam_index"],
-                                date=info["date"],
-                                file_start_time=info["file_start_time"],
-                                file_end_time=info["file_end_time"],
-                                file_duration=duration,
-                            )
-                            if ok:
-                                total_added += 1
-                            else:
-                                total_skipped += 1
+                            task_rec = {
+                                "filepath": entry.path,
+                                "cam_index": info["cam_index"],
+                                "date": info["date"],
+                                "file_start_time": info["file_start_time"],
+                                "file_end_time": info["file_end_time"],
+                                "file_duration": duration,
+                            }
+                            pending_batch.append(task_rec)
+                            if len(pending_batch) == SCAN_BATCH_SIZE:
+                                progress.update(f"批量登记 {len(pending_batch)} 个文件", total_added + total_skipped)
+                                added, skipped = db.add_file_tasks_batch(pending_batch)
+                                total_added += added
+                                total_skipped += skipped
+                                pending_batch.clear()
                         except OSError:
                             logger.exception("无法扫描文件: %s", entry.path)
                             raise
                         finally:
                             progress.update(f"枚举目录 {target_dir}", total_added + total_skipped + total_frozen)
                             waiting_since = time.monotonic()
+                enumeration_s += time.monotonic() - waiting_since
+                if pending_batch:
+                    progress.update(f"批量登记 {len(pending_batch)} 个文件", total_added + total_skipped + total_frozen)
+                    b_added, b_skipped = db.add_file_tasks_batch(pending_batch)
+                    total_added += b_added
+                    total_skipped += b_skipped
                 finished = time.monotonic()
-                enumeration_s += finished - waiting_since
                 logger.info("目录扫描完成 %s: 条目=%d 目录检查=%.3fs 枚举首条=%s 枚举等待=%.3fs 目录总耗时=%.3fs",
                             target_dir, entry_count, enumeration_start - directory_start,
                             f"{first_entry_s:.3f}s" if first_entry_s is not None else "无",
@@ -272,7 +281,7 @@ def get_date_cam_groups(
         """SELECT DISTINCT date, cam_index FROM file_tasks
            ORDER BY date, cam_index"""
     ).fetchall()
-    selected_dates = set(dates) if dates else None
+    selected_dates = set(dates) if dates is not None else None
     return [(r["date"], r["cam_index"]) for r in rows
             if (selected_dates is None or r["date"] in selected_dates)
             and (cam_index is None or r["cam_index"] == cam_index)]

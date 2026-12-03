@@ -115,8 +115,9 @@ def test_synthetic_cli_delivers_and_reuses_two_cameras(tmp_path, mock_config, mo
         apply_smoothing=False, pre_roll=0.2, post_roll=0.2, action_coalesce_gap=0.2,
     )
     settings["audio_vad"] = {"enabled": True, "prescreen_audio_gate": True}
+    settings["hardware"]["max_io_concurrency"] = 5
     settings["render"].update(
-        max_concurrency=1, batch_max_files=1, hw_decode=False, generate_subtitles=True,
+        max_concurrency=1, batch_max_files=4, hw_decode=False, generate_subtitles=True,
         local_staging_enabled=True,
     )
     settings["output"].update(naming="DailyVlog_{date}_{mac}.mp4", resolution="128x128", fps=FPS)
@@ -162,6 +163,17 @@ def test_synthetic_cli_delivers_and_reuses_two_cameras(tmp_path, mock_config, mo
 
     batches = sorted(config.TEMP_DIR.glob("_batch*.mp4"))
     assert len(batches) == 5
+    primary_batches = sorted(config.TEMP_DIR.glob(f"_batch*_{DATE}_cam0.mp4"))
+    assert len(primary_batches) == 4
+    frame = 0
+    mapped = primary["delivery_mapping"]["segments"]
+    for batch in primary_batches:
+        index = int(batch.name.split("_")[1].removeprefix("batch"))
+        segments = [seg for seg in mapped if seg["batch_index"] == index]
+        assert segments[0]["output_start_frame"] == frame
+        with av.open(str(batch)) as media:
+            frame += media.streams.video[0].frames
+        assert segments[-1]["output_end_frame"] == frame
     for batch in batches:
         _assert_manifest(batch)
     for staging in (config.TEMP_STAGING_DIR, config.TEMP_DIR / "_render_stage"):

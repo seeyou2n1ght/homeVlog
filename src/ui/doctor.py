@@ -190,21 +190,32 @@ def run_system_doctor() -> Dict[str, Any]:
     }
 
 
-def print_doctor_report(console: Console = None) -> bool:
-    """以 Rich 格式在控制台打印高质感系统就绪诊断卡片。
-    
+def print_doctor_report(console: Console = None, *, as_json: bool = False) -> bool:
+    """以 Rich 格式或 JSON 在控制台打印系统就绪诊断报告。
+
     返回: True (全部就绪), False (存在关键阻塞项)
     """
     if console is None:
         console = Console()
 
     report = run_system_doctor()
+    all_passed = (
+        bool(report["python"]["passed"])
+        and bool(report["ffmpeg"]["passed"])
+        and bool(report["storage"]["disk_ok"])
+        and all(i["exists"] for i in report["storage"]["inputs"])
+        and bool(report["model"]["exists"])
+    )
+    if as_json:
+        import json
+        payload = {"passed": all_passed, **report}
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return all_passed
+
     table = Table(show_header=True, header_style="bold cyan", border_style="dim")
     table.add_column("检查项目", style="bold", width=22)
     table.add_column("状态", justify="center", width=10)
     table.add_column("详细诊断与配置信息", style="white")
-
-    all_passed = True
 
     # 1. Python 环境
     py_data = report["python"]

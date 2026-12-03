@@ -48,16 +48,40 @@ def is_interactive_terminal() -> bool:
     return console.is_terminal and not console.is_dumb_terminal
 
 
-def get_hardware_summary_string() -> str:
-    """动态探测当前平台 CPU 与 GPU 算力组合描述，取代静态写例文案。"""
+def get_hardware_summary_string(config: Optional[Dict[str, Any]] = None) -> str:
+    """根据实际生效配置与平台算力生成硬件分工描述。"""
+    if config:
+        from src.core.config import uses_software_pipeline
+        if uses_software_pipeline(config):
+            return "CPU（预筛、精析与渲染）"
+
+    dev_clean: Optional[str] = None
     try:
         import torch
         if torch.cuda.is_available():
             dev_name = torch.cuda.get_device_name(0)
             dev_clean = dev_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
-            return f"独显 {dev_clean}（AI 分析+渲染）＋ 核显/CPU（粗筛解码）"
     except Exception:
         pass
+
+    if config:
+        pipe_cfg = config.get("pipeline", {}) or {}
+        det_cfg = config.get("detection", {}) or {}
+        hw_cfg = config.get("hardware", {}) or {}
+        render_cfg = config.get("render", {}) or {}
+        policy = str(pipe_cfg.get("render_gpu_policy", "hybrid")).strip().lower()
+        analysis_w = int(det_cfg.get("analysis_max_workers", 4))
+        nv_w = int(hw_cfg.get("max_nv_concurrency", render_cfg.get("max_concurrency", 2)))
+        gpu_label = f"独显 {dev_clean}" if dev_clean else "独立显卡"
+        if policy == "hybrid":
+            return f"{gpu_label}（AI 精析 {analysis_w}W + NVENC 渲染 {nv_w}W）＋ QSV 核显（粗筛 + 轻批渲染）"
+        if policy in ("nvenc_only", "gpu_only"):
+            return f"{gpu_label}（AI 精析 {analysis_w}W + NVENC 渲染 {nv_w}W）＋ 核显/CPU（粗筛）"
+        if policy == "qsv_only":
+            return f"QSV 核显（粗筛 + 渲染）＋ {gpu_label}（AI 精析 {analysis_w}W）"
+
+    if dev_clean:
+        return f"独显 {dev_clean}（AI 分析+渲染）＋ 核显/CPU（粗筛解码）"
     return "核显/CPU（解码+粗筛）＋ 独立算力（AI 分析+渲染）"
 
 
@@ -67,10 +91,11 @@ def print_batch_startup_banner(
     cameras: List[str],
     output_dir: str = "output",
     device_info: str | None = None,
+    config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """在多天批量浓缩任务启动时，打印宏观全局规划 Banner。"""
     if not device_info:
-        device_info = get_hardware_summary_string()
+        device_info = get_hardware_summary_string(config=config)
 
     table = Table.grid(padding=(0, 2))
     table.add_column(style="bold cyan", justify="right")
@@ -104,10 +129,11 @@ def print_startup_banner(
     output_path: Optional[str] = None,
     cam_name: Optional[str] = None,
     batch_progress: Optional[str] = None,
+    config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """以高质感 Rich 面板展示流水线启动配置与硬件就绪状态。"""
     if not device_info:
-        device_info = get_hardware_summary_string()
+        device_info = get_hardware_summary_string(config=config)
 
     hours = total_duration_s / 3600.0
 
@@ -291,16 +317,28 @@ def print_batch_summary_table(results: List[Dict[str, Any]]) -> None:
     total_in_dur = sum(r.get("input_duration_s", 0.0) for r in results)
     total_vlog_dur = sum(r.get("vlog_duration_s", 0.0) for r in results)
     total_size_mb = sum(r.get("output_size_mb", 0.0) for r in results)
-    total_wall_s = sum(r.get("wall_clock_s", 0.0) for r in results)
-    avg_speedup = (total_in_dur / total_wall_s) if total_wall_s > 0 else 0.0
+    executed = [r for r in results if r.get("status") != "SKIPPED"]
+    exec_in_dur = sum(r.get("input_duration_s", 0.0) for r in executed)
+    exec_wall_s = sum(r.get("wall_clock_s", 0.0) for r in executed)
+    avg_speedup = (exec_in_dur / exec_wall_s) if exec_wall_s > 0 else 0.0
+    ok_count = sum(1 for r in results if r.get("status") == "SUCCESS")
+    skipped_count = sum(1 for r in results if r.get("status") == "SKIPPED")
+    fail_count = len(results) - ok_count - skipped_count
+    if skipped_count > 0:
+        footer_parts = [f"{ok_count} 成功", f"{skipped_count} 跳过"]
+        if fail_count > 0:
+            footer_parts.append(f"{fail_count} 失败")
+        status_footer = " · ".join(footer_parts)
+    else:
+        status_footer = f"{ok_count}/{len(results)} 成功"
 
     table.add_column("原始时长", justify="right", style="yellow", footer=f"{total_in_dur / 3600:.2f}h")
     table.add_column("成片时长", justify="right", style="cyan", footer=f"{total_vlog_dur / 60:.1f}m")
-    table.add_column("浓缩比", justify="right", style="bold green", footer=f"{(total_in_dur / max(total_vlog_dur, 0.1)):.1f}×")
+    table.add_column("浓缩比", justify="right", style="bold green", footer=f"{(total_in_dur / max(total_vlog_dur, 0.1)):.1f}×" if total_vlog_dur > 0 else "-")
     table.add_column("成片体积", justify="right", style="magenta", footer=f"{total_size_mb:.1f} MB")
-    table.add_column("处理壁钟", justify="right", style="yellow", footer=f"{int(total_wall_s // 60)}分{int(total_wall_s % 60)}秒")
-    table.add_column("处理速度", justify="right", style="bold red", footer=f"{avg_speedup:.1f}×")
-    table.add_column("状态", justify="center", footer=f"{sum(1 for r in results if r.get('status') == 'SUCCESS')}/{len(results)} 成功")
+    table.add_column("处理壁钟", justify="right", style="yellow", footer=f"{int(exec_wall_s // 60)}分{int(exec_wall_s % 60)}秒")
+    table.add_column("处理速度", justify="right", style="bold red", footer=f"{avg_speedup:.1f}×" if exec_wall_s > 0 else "-")
+    table.add_column("状态", justify="center", footer=status_footer)
 
     for idx, r in enumerate(results, 1):
         d = r.get("date", "-")
@@ -312,7 +350,8 @@ def print_batch_summary_table(results: List[Dict[str, Any]]) -> None:
         sz = f"{r.get('output_size_mb', 0.0):.1f} MB"
         w_s = int(r.get("wall_clock_s", 0.0))
         w_str = f"{w_s // 60:02d}:{w_s % 60:02d}"
-        spd = f"{r.get('speedup_x', 0.0):.1f}×"
+        is_skipped = r.get("status") == "SKIPPED"
+        spd = "-" if is_skipped else f"{r.get('speedup_x', 0.0):.1f}×"
         st = {"SUCCESS": "[bold green]✔ 完成[/bold green]",
               "SKIPPED": "[cyan]已交付跳过[/cyan]"}.get(r.get("status"), "[bold red]✖ 失败[/bold red]")
 
@@ -321,33 +360,234 @@ def print_batch_summary_table(results: List[Dict[str, Any]]) -> None:
     console.print(table)
 
 
-def print_status_table(db: Any, camera_display_names: Optional[Dict[int, str]] = None) -> None:
-    """展示当前数据库中全部日期/机位的归档任务处理进度与成片状态。"""
+def _fetch_render_tasks_map(db: Any) -> Dict[Tuple[str, int], Dict[str, Any]]:
+    """Load render_tasks rows tolerating both migrated and legacy schemas."""
+    render_tasks: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    try:
+        r_rows = db.conn.execute(
+            """SELECT date, cam_index, status, output_file, error_msg,
+                      last_run_id, delivered_at, output_size_bytes,
+                      vlog_duration_s, source_duration_s, config_hash,
+                      max_clock_error_ticks
+               FROM render_tasks"""
+        ).fetchall()
+        for r in r_rows:
+            render_tasks[(r["date"], r["cam_index"])] = dict(r)
+    except Exception:
+        try:
+            r_rows = db.conn.execute("SELECT date, cam_index, status, output_file, error_msg FROM render_tasks").fetchall()
+            for r in r_rows:
+                render_tasks[(r["date"], r["cam_index"])] = dict(r)
+        except Exception:
+            pass
+    return render_tasks
+
+
+def build_status_report(
+    db: Any,
+    *,
+    camera_display_names: Optional[Dict[int, str]] = None,
+    dates: Optional[List[str]] = None,
+    cam_index: Optional[int] = None,
+    only_failed: bool = False,
+    show_all: bool = False,
+    recent_days: int = 14,
+) -> Dict[str, Any]:
+    """Build structured archive/progress status report from DB (read-only)."""
+    clauses: List[str] = []
+    params: List[Any] = []
+    if dates is not None:
+        if not dates:
+            clauses.append("1 = 0")
+        else:
+            placeholders = ",".join("?" for _ in dates)
+            clauses.append(f"date IN ({placeholders})")
+            params.extend(dates)
+    if cam_index is not None:
+        clauses.append("cam_index = ?")
+        params.append(cam_index)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
     rows = db.conn.execute(
-        """SELECT 
-            date, 
-            cam_index, 
+        f"""SELECT
+            date,
+            cam_index,
             COUNT(*) as total_files,
             SUM(CASE WHEN prescreen_status != 'PENDING' THEN 1 ELSE 0 END) as prescreen_done,
             SUM(CASE WHEN prescreen_status = 'SUSPICIOUS' THEN 1 ELSE 0 END) as suspicious_count,
             SUM(CASE WHEN analysis_status != 'PENDING' AND prescreen_status = 'SUSPICIOUS' THEN 1 ELSE 0 END) as analysis_done,
+            SUM(CASE WHEN prescreen_status = 'FAILED' OR analysis_status = 'FAILED' THEN 1 ELSE 0 END) as failed_files,
+            SUM(CASE WHEN prescreen_status = 'SKIPPED_EXCLUDED' OR analysis_status = 'SKIPPED_EXCLUDED' THEN 1 ELSE 0 END) as excluded_files,
+            SUM(CASE WHEN prescreen_status = 'SKIPPED_EMPTY' THEN 1 ELSE 0 END) as empty_files,
             SUM(file_duration) as total_duration
-        FROM file_tasks 
+        FROM file_tasks
+        {where_sql}
         GROUP BY date, cam_index
-        ORDER BY date, cam_index"""
+        ORDER BY date, cam_index""",
+        params,
     ).fetchall()
 
-    if not rows:
-        console.print("[yellow]数据库中暂无任何监控切片任务记录。可运行 'uv run python main.py --scan' 扫描素材。[/yellow]")
-        return
+    from src.core.database import pending_reanalysis_groups
+    pending_reanalysis = pending_reanalysis_groups(db.conn)
+    render_tasks = _fetch_render_tasks_map(db)
 
-    render_tasks = {}
-    try:
-        r_rows = db.conn.execute("SELECT date, cam_index, status, output_file, error_msg FROM render_tasks").fetchall()
-        for r in r_rows:
-            render_tasks[(r["date"], r["cam_index"])] = (r["status"], r["output_file"], r["error_msg"])
-    except Exception:
-        pass
+    fold = not show_all and dates is None and not only_failed and recent_days > 0
+    recent = set(sorted({row["date"] for row in rows})[-recent_days:]) if fold else set()
+    visible_items = []
+    all_items: List[Dict[str, Any]] = []
+    for r in rows:
+        d = str(r["date"])
+        cam = int(r["cam_index"])
+        cam_text = camera_display_names.get(cam, f"Cam {cam}") if camera_display_names else f"Cam {cam}"
+        if " (" in cam_text:
+            cam_text = cam_text.split(" (")[0]
+        total_f = int(r["total_files"] or 0)
+        p_done = int(r["prescreen_done"] or 0)
+        sus_cnt = int(r["suspicious_count"] or 0)
+        a_done = int(r["analysis_done"] or 0)
+        failed_f = int(r["failed_files"] or 0)
+        excluded_f = int(r["excluded_files"] or 0)
+        empty_f = int(r["empty_files"] or 0)
+        dur_s = float(r["total_duration"] or 0.0)
+
+        rt = render_tasks.get((d, cam), {})
+        status = rt.get("status") or "PENDING"
+        retry_pending = (d, cam) in pending_reanalysis
+        is_failed = (status == "FAILED") or (failed_f > 0) or retry_pending
+        if only_failed and not is_failed:
+            continue
+        visible = not fold or d in recent or status != "COMPLETED" or is_failed
+        out_file = rt.get("output_file")
+        has_out = None if out_file or status == "COMPLETED" else False
+        actual_size_bytes = None
+        if visible and out_file:
+            try:
+                actual_size_bytes = Path(out_file).stat().st_size
+                has_out = True
+            except FileNotFoundError:
+                has_out = False
+            except OSError as exc:
+                logging.getLogger("homevlog").warning("无法读取交付文件属性 %s: %s", out_file, exc)
+        db_size_bytes = rt.get("output_size_bytes")
+        effective_size_bytes = actual_size_bytes if actual_size_bytes is not None else (
+            int(db_size_bytes) if db_size_bytes is not None else None
+        )
+        vlog_dur_s = float(rt["vlog_duration_s"]) if rt.get("vlog_duration_s") is not None else None
+        src_dur_recorded = float(rt["source_duration_s"]) if rt.get("source_duration_s") is not None else dur_s
+        condensation_ratio = (
+            round(src_dur_recorded / max(vlog_dur_s, 0.1), 2)
+            if (vlog_dur_s is not None and vlog_dur_s > 0)
+            else None
+        )
+
+        item = {
+            "date": d,
+            "cam_index": cam,
+            "cam_name": cam_text,
+            "total_files": total_f,
+            "source_duration_s": round(dur_s, 2),
+            "prescreen_done": p_done,
+            "suspicious_count": sus_cnt,
+            "analysis_done": a_done,
+            "failed_files": failed_f,
+            "excluded_files": excluded_f,
+            "empty_files": empty_f,
+            "render_status": status,
+            "reanalysis_pending": retry_pending,
+            "output_file": out_file,
+            "output_exists": has_out,
+            "output_size_bytes": effective_size_bytes,
+            "output_size_mb": round(effective_size_bytes / (1024 * 1024), 2) if effective_size_bytes is not None else None,
+            "vlog_duration_s": round(vlog_dur_s, 2) if vlog_dur_s is not None else None,
+            "condensation_ratio": condensation_ratio,
+            "delivered_at": rt.get("delivered_at"),
+            "last_run_id": rt.get("last_run_id"),
+            "max_clock_error_ticks": rt.get("max_clock_error_ticks"),
+            "error_msg": rt.get("error_msg"),
+        }
+        all_items.append(item)
+        if visible:
+            visible_items.append(item)
+
+    # Summary computed over all matching groups before compact recent-day folding
+    summary = {
+        "total_groups": len(all_items),
+        "completed": sum(1 for x in all_items if x["render_status"] == "COMPLETED"),
+        "failed": sum(1 for x in all_items if x["render_status"] == "FAILED" or x["failed_files"] > 0 or x["reanalysis_pending"]),
+        "rendering": sum(1 for x in all_items if x["render_status"] == "RENDERING"),
+        "pending": sum(1 for x in all_items if x["render_status"] not in ("COMPLETED", "FAILED", "RENDERING")),
+        "archived_offline": sum(1 for x in all_items if x["render_status"] == "COMPLETED" and x["output_exists"] is False),
+        "archive_unchecked": sum(1 for x in all_items if x["render_status"] == "COMPLETED" and x["output_exists"] is None),
+        "total_files": sum(x["total_files"] for x in all_items),
+        "total_source_hours": round(sum(x["source_duration_s"] for x in all_items) / 3600.0, 2),
+        "total_output_gb": round(sum((x["output_size_bytes"] or 0) for x in all_items) / (1024 ** 3), 2),
+    }
+
+    hidden_completed_count = len(all_items) - len(visible_items)
+
+    return {
+        "summary": summary,
+        "hidden_completed_count": hidden_completed_count,
+        "filters": {
+            "dates": dates or [],
+            "cam_index": cam_index,
+            "only_failed": only_failed,
+            "show_all": show_all,
+            "recent_days": recent_days,
+        },
+        "groups": visible_items,
+    }
+
+
+def print_status_table(
+    db: Any,
+    camera_display_names: Optional[Dict[int, str]] = None,
+    *,
+    dates: Optional[List[str]] = None,
+    cam_index: Optional[int] = None,
+    only_failed: bool = False,
+    show_all: bool = False,
+    recent_days: int = 14,
+    as_json: bool = False,
+) -> Dict[str, Any]:
+    """展示当前数据库中日期/机位的归档任务处理进度与成片状态（支持筛选与 JSON 输出）。"""
+    report = build_status_report(
+        db,
+        camera_display_names=camera_display_names,
+        dates=dates,
+        cam_index=cam_index,
+        only_failed=only_failed,
+        show_all=show_all,
+        recent_days=recent_days,
+    )
+
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+        return report
+
+    groups = report["groups"]
+    summary = report["summary"]
+    if not groups:
+        if dates or cam_index is not None or only_failed:
+            console.print("[yellow]当前筛选条件下没有匹配的归档任务记录。[/yellow]")
+        else:
+            console.print("[yellow]数据库中暂无任何监控切片任务记录。可运行 'uv run python main.py --scan' 扫描素材。[/yellow]")
+        return report
+
+    # 顶部宏观汇总条
+    summary_parts = [
+        f"归档组 [bold white]{summary['total_groups']}[/]",
+        f"[bold green]已交付 {summary['completed']}[/]",
+        f"[yellow]待处理 {summary['pending']}[/]",
+    ]
+    if summary["rendering"]:
+        summary_parts.append(f"[cyan]渲染中 {summary['rendering']}[/]")
+    if summary["failed"]:
+        summary_parts.append(f"[bold red]失败 {summary['failed']}[/]")
+    summary_parts.append(f"素材 [bold yellow]{summary['total_source_hours']:.1f}h[/] ({summary['total_files']} 切片)")
+    if summary["total_output_gb"] > 0:
+        summary_parts.append(f"已知成片 [magenta]{summary['total_output_gb']:.2f} GiB[/]")
+    console.print("📋 " + " | ".join(summary_parts))
 
     table = Table(
         title="[bold cyan]📋 HomeVlog 素材归档与处理进度总览[/bold cyan]",
@@ -362,53 +602,235 @@ def print_status_table(db: Any, camera_display_names: Optional[Dict[int, str]] =
     table.add_column("预筛选进度", justify="center", style="white", no_wrap=True)
     table.add_column("AI精析进度", justify="center", style="white", no_wrap=True)
     table.add_column("成片状态", justify="center", no_wrap=True)
-    table.add_column("成片体积", justify="right", style="magenta", no_wrap=True)
+    table.add_column("成片体积/时长", justify="right", style="magenta", no_wrap=True)
 
-    failures = []
-    for idx, r in enumerate(rows, 1):
-        d = r["date"]
-        cam = r["cam_index"]
-        cam_text = camera_display_names.get(cam, f"Cam {cam}") if camera_display_names else f"Cam {cam}"
-        if " (" in cam_text:
-            cam_text = cam_text.split(" (")[0]
-        total_f = r["total_files"]
-        dur_h = (r["total_duration"] or 0.0) / 3600.0
+    failures: List[str] = []
+    for idx, item in enumerate(groups, 1):
+        d = item["date"]
+        cam_text = item["cam_name"]
+        total_f = item["total_files"]
+        dur_h = item["source_duration_s"] / 3600.0
 
-        p_done = r["prescreen_done"] or 0
-        p_str = f"{p_done}/{total_f} ({int(p_done/total_f*100)}%)"
+        p_done = item["prescreen_done"]
+        p_pct = int(p_done / total_f * 100) if total_f else 0
+        p_str = f"{p_done}/{total_f} ({p_pct}%)"
 
-        sus_cnt = r["suspicious_count"] or 0
-        a_done = r["analysis_done"] or 0
+        sus_cnt = item["suspicious_count"]
+        a_done = item["analysis_done"]
         if sus_cnt == 0:
             a_str = "[dim]0 疑点 (纯静态)[/dim]"
         else:
-            a_str = f"{a_done}/{sus_cnt} ({int(a_done/sus_cnt*100)}%)"
+            a_str = f"{a_done}/{sus_cnt} ({int(a_done / sus_cnt * 100)}%)"
 
-        status, out_file, error_msg = render_tasks.get((d, cam), ("PENDING", None, None))
-        out_p = Path(out_file) if out_file else None
-        has_out = out_p.exists() if out_p else False
-        out_size_mb = (out_p.stat().st_size / (1024 * 1024)) if has_out else 0.0
+        status = item["render_status"]
+        has_out = item["output_exists"]
+        out_mb = item["output_size_mb"]
+        vlog_s = item["vlog_duration_s"]
+        error_msg = item["error_msg"]
 
+        dur_suffix = f" ({vlog_s / 60:.1f}m)" if vlog_s else ""
         if status == "FAILED":
             st_text = "[bold red]✖ 渲染失败[/bold red]"
             sz_text = "-"
             if error_msg:
                 failures.append(f"{d} · {cam_text}: {error_msg}")
+        elif item["reanalysis_pending"]:
+            st_text = "[yellow]重析未完成[/yellow]"
+            sz_text = "-"
+        elif has_out is None and status == "COMPLETED":
+            st_text = "[green]✔ 已渲染[/green]"
+            sz_text = "[yellow]文件状态未知[/yellow]"
         elif has_out:
             st_text = "[bold green]✔ 已就绪[/bold green]"
-            sz_text = f"{out_size_mb:.1f} MB"
+            sz_text = f"{out_mb:.1f} MB{dur_suffix}" if out_mb is not None else "-"
         elif status == "COMPLETED":
             st_text = "[green]✔ 已渲染[/green]"
-            sz_text = "[dim]记录的路径下未找到文件[/dim]" if out_file else "[dim]未知路径[/dim]"
+            if out_mb is not None:
+                sz_text = f"[dim]{out_mb:.1f} MB{dur_suffix} · 已归档[/dim]"
+            else:
+                sz_text = "[dim]已归档/已移走[/dim]" if item["output_file"] else "[dim]未知路径[/dim]"
+        elif status == "RENDERING":
+            st_text = "[cyan]⚙ 渲染中[/cyan]"
+            sz_text = "-"
         else:
             st_text = "[yellow]⏳ 待处理[/yellow]"
             sz_text = "-"
 
+        if item["failed_files"] > 0 and status != "FAILED":
+            failures.append(f"{d} · {cam_text}: 存在 {item['failed_files']} 个 FAILED 切片")
+
         table.add_row(str(idx), str(d), cam_text, str(total_f), f"{dur_h:.2f} 小时", p_str, a_str, st_text, sz_text)
 
     console.print(table)
+    hidden = report["hidden_completed_count"]
+    if hidden > 0:
+        console.print(
+            f"[dim]ℹ 已折叠 {hidden} 条更早的已完成记录（默认仅展开失败/待处理及最近 {recent_days} 天）。"
+            "使用 --all 查看全量，或配合 --days / --date-range / --cam / --failed 精确筛选。[/dim]"
+        )
     if failures:
         print_error_summary(failures)
+    return report
+
+
+def build_dry_run_plan(
+    db: Any,
+    *,
+    groups: List[Tuple[str, int]],
+    camera_display_names: Optional[Dict[int, str]] = None,
+    skip_render: bool = False,
+    force_render: bool = False,
+    reanalyze: bool = False,
+) -> Dict[str, Any]:
+    """Compute a strictly read-only execution plan for the selected (date, cam) groups."""
+    render_tasks = _fetch_render_tasks_map(db)
+    blockers = db.reanalysis_blockers(groups, force_render) if reanalyze else set()
+    plan_items: List[Dict[str, Any]] = []
+    action_counts: Dict[str, int] = {}
+    total_files = 0
+    total_duration_s = 0.0
+
+    for d, cam in groups:
+        row = db.conn.execute(
+            """SELECT
+                COUNT(*) as total_files,
+                SUM(CASE WHEN prescreen_status = 'PENDING' THEN 1 ELSE 0 END) as prescreen_pending,
+                SUM(CASE WHEN prescreen_status = 'SUSPICIOUS' AND analysis_status = 'PENDING' THEN 1 ELSE 0 END) as analysis_pending,
+                SUM(CASE WHEN prescreen_status = 'FAILED' OR analysis_status = 'FAILED' THEN 1 ELSE 0 END) as failed_files,
+                SUM(file_duration) as total_duration
+            FROM file_tasks
+            WHERE date = ? AND cam_index = ?""",
+            (d, cam),
+        ).fetchone()
+        n_files = int(row["total_files"] or 0) if row else 0
+        p_pending = int(row["prescreen_pending"] or 0) if row else 0
+        a_pending = int(row["analysis_pending"] or 0) if row else 0
+        failed_f = int(row["failed_files"] or 0) if row else 0
+        dur_s = float(row["total_duration"] or 0.0) if row else 0.0
+
+        rt = render_tasks.get((d, cam), {})
+        r_status = rt.get("status") or "PENDING"
+        is_completed = r_status == "COMPLETED"
+
+        if blockers:
+            action = "REQUIRES_FORCE_RENDER" if (d, cam) in blockers else "BATCH_BLOCKED"
+        elif is_completed and not force_render and not reanalyze:
+            action = "SKIP_COMPLETED"
+        elif reanalyze:
+            action = "REANALYZE_ONLY" if skip_render else "REANALYZE_AND_RENDER"
+        elif skip_render:
+            action = "ANALYZE_ONLY"
+        elif r_status == "FAILED" or failed_f > 0:
+            action = "RETRY_FAILED"
+        elif p_pending == 0 and a_pending == 0:
+            action = "RENDER_ONLY"
+        else:
+            action = "ANALYZE_AND_RENDER"
+
+        cam_text = camera_display_names.get(cam, f"Cam {cam}") if camera_display_names else f"Cam {cam}"
+        if " (" in cam_text:
+            cam_text = cam_text.split(" (")[0]
+
+        action_counts[action] = action_counts.get(action, 0) + 1
+        total_files += n_files
+        total_duration_s += dur_s
+        plan_items.append({
+            "date": str(d),
+            "cam_index": int(cam),
+            "cam_name": cam_text,
+            "action": action,
+            "render_status": r_status,
+            "total_files": n_files,
+            "prescreen_pending": p_pending,
+            "analysis_pending": a_pending,
+            "failed_files": failed_f,
+            "source_duration_s": round(dur_s, 2),
+        })
+
+    return {
+        "read_only": True,
+        "total_groups": len(plan_items),
+        "total_files": total_files,
+        "total_source_hours": round(total_duration_s / 3600.0, 2),
+        "action_counts": action_counts,
+        "groups": plan_items,
+    }
+
+
+def print_dry_run_plan(
+    plan: Dict[str, Any],
+    *,
+    stage: str = "all",
+    skip_render: bool = False,
+    dashboard_enabled: bool = True,
+    as_json: bool = False,
+) -> None:
+    """Render dry-run preview panel & per-group action table (or JSON)."""
+    if as_json:
+        payload = {
+            **plan,
+            "stage": stage,
+            "skip_render": skip_render,
+            "dashboard_enabled": dashboard_enabled,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return
+
+    action_labels = {
+        "REQUIRES_FORCE_RENDER": "[red]已交付，重析需要 --force-render（整批停止）[/red]",
+        "BATCH_BLOCKED": "[yellow]整批停止，未执行[/yellow]",
+        "SKIP_COMPLETED": "[cyan]跳过（已交付）[/cyan]",
+        "RENDER_ONLY": "[green]仅渲染（分析已就绪）[/green]",
+        "ANALYZE_AND_RENDER": "[yellow]分析 + 渲染[/yellow]",
+        "ANALYZE_ONLY": "[yellow]仅分析（跳过渲染）[/yellow]",
+        "RETRY_FAILED": "[bold red]重试失败任务[/bold red]",
+        "REANALYZE_AND_RENDER": "[magenta]重析 + 渲染[/magenta]",
+        "REANALYZE_ONLY": "[magenta]仅重析[/magenta]",
+    }
+    counts = plan.get("action_counts", {})
+    breakdown = " | ".join(
+        f"{action_labels.get(k, k)}: [bold]{v}[/]"
+        for k, v in counts.items()
+    ) or "[dim]无待执行组[/dim]"
+
+    summary_grid = Table.grid(padding=(0, 2))
+    summary_grid.add_column(style="bold cyan", justify="right")
+    summary_grid.add_column(style="white")
+    summary_grid.add_row("🎯 规划执行组:", f"共 [bold yellow]{plan['total_groups']}[/] 个日期机位组 (只读模式，未扫描/未写入数据库)")
+    summary_grid.add_row("📌 动作分布:", breakdown)
+    summary_grid.add_row("⚙️ 执行阶段:", f"[bold magenta]{stage.upper()}[/] (跳过渲染: {skip_render})")
+    summary_grid.add_row("🖥️ 终端显示:", "实时仪表盘 (Live TUI)" if dashboard_enabled else "无头流式心跳 (Plain Text)")
+    summary_grid.add_row("📊 涉及素材:", f"[bold green]{plan['total_files']}[/] 个切片 (总计 [bold yellow]{plan['total_source_hours']:.2f}[/] 小时)")
+
+    renderables: List[Any] = [summary_grid]
+    groups = plan.get("groups", [])
+    if groups:
+        detail_table = Table(border_style="dim", show_header=True, header_style="bold cyan")
+        detail_table.add_column("日期", justify="center", style="yellow")
+        detail_table.add_column("机位", justify="center", style="green")
+        detail_table.add_column("切片", justify="right", style="cyan")
+        detail_table.add_column("待粗筛/待精析", justify="center")
+        detail_table.add_column("计划动作", justify="left")
+        max_rows = 30
+        for item in groups[:max_rows]:
+            detail_table.add_row(
+                item["date"],
+                item["cam_name"],
+                str(item["total_files"]),
+                f"{item['prescreen_pending']}/{item['analysis_pending']}",
+                action_labels.get(item["action"], item["action"]),
+            )
+        renderables.append(detail_table)
+        if len(groups) > max_rows:
+            renderables.append(Text(f"… 其余 {len(groups) - max_rows} 个组已省略（可加 --json 查看完整计划）", style="dim"))
+
+    panel = Panel(
+        Group(*renderables),
+        title="[bold blue]🔍 HomeVlog 只读规划预览 (Dry Run)[/bold blue]",
+        border_style="bright_blue",
+        padding=(1, 2),
+    )
+    console.print(panel)
 
 
 def print_error_summary(errors: List[str]) -> None:
@@ -463,10 +885,19 @@ def print_scan_results(
 class PlainProgressTracker:
     """针对无头环境 (--no-tui / CI / 管道重定向) 的流式单行心跳进度汇报器。"""
 
-    def __init__(self, date: str, cam_index: int, total_files: int, interval_s: float = 12.0, cam_name: str | None = None):
+    def __init__(
+        self,
+        date: str,
+        cam_index: int,
+        total_files: int,
+        interval_s: float = 12.0,
+        cam_name: str | None = None,
+        batch_progress: str | None = None,
+    ):
         self.date = date
         self.cam_index = cam_index
         self.cam_name = cam_name or f"Cam {cam_index}"
+        self.batch_progress = batch_progress
         self.total_files = max(1, total_files)
         self.interval_s = interval_s
         self._last_report = 0.0
@@ -497,9 +928,10 @@ class PlainProgressTracker:
             r_pct = int((render_done / max(1, render_total)) * 100) if render_total > 0 else 0
 
             now_str = time.strftime("%H:%M:%S")
+            progress_prefix = f"{self.batch_progress} " if self.batch_progress else ""
             render_progress = "" if detail else f"③渲染: {render_done}/{render_total} ({r_pct}%) | "
             line = (
-                f"[{now_str}] [HomeVlog {self.date} | 机位 {self.cam_name}] "
+                f"[{now_str}] [HomeVlog {progress_prefix}{self.date} | 机位 {self.cam_name}] "
                 f"①粗筛: {prescreen_done}/{prescreen_total} ({p_pct}%) | "
                 f"②精析: {analysis_done}/{analysis_total} ({a_pct}%) | "
                 f"{render_progress}"
@@ -513,7 +945,8 @@ class PipelineDashboard:
     终极多任务终端动态仪表盘 (Unified Multi-Stage Terminal Dashboard).
 
     集成：
-    - 三阶段进度管理 (Prescreen, Analysis, Render)
+    - 三阶段进度管理 (Prescreen, Analysis, Render) 与实时吞吐/ETA 估算
+    - 多并发渲染 Worker 活跃批次同步追踪
     - 队列积压水位实时监视
     - 异构调度器硬件状态徽标 (QSV 独占 / NVDEC 协同 / 渲染抢占)
     - VRAM 显存实时监控指示
@@ -529,10 +962,12 @@ class PipelineDashboard:
         render_enabled: bool = True,
         enabled: bool = True,
         cam_name: str | None = None,
+        batch_progress: str | None = None,
     ):
         self.date = date
         self.cam_index = cam_index
         self.cam_name = cam_name or f"Cam {cam_index}"
+        self.batch_progress = batch_progress
         self.render_enabled = render_enabled
         self.enabled = enabled and is_interactive_terminal()
 
@@ -571,7 +1006,11 @@ class PipelineDashboard:
 
         # 无头/非交互环境流式汇报器
         self.tracker: Optional[PlainProgressTracker] = (
-            PlainProgressTracker(date, cam_index, self.total_files, cam_name=self.cam_name) if not self.enabled else None
+            PlainProgressTracker(
+                date, cam_index, self.total_files,
+                cam_name=self.cam_name, batch_progress=self.batch_progress,
+            )
+            if not self.enabled else None
         )
 
         # 视图刷新节流与脉冲定时器
@@ -599,7 +1038,10 @@ class PipelineDashboard:
         live, self.live = self.live, None
         self.enabled = False
         unregister_dashboard()
-        self.tracker = PlainProgressTracker(self.date, self.cam_index, self.total_files, cam_name=self.cam_name)
+        self.tracker = PlainProgressTracker(
+            self.date, self.cam_index, self.total_files,
+            cam_name=self.cam_name, batch_progress=self.batch_progress,
+        )
         if live:
             try:
                 live.stop()
@@ -718,6 +1160,18 @@ class PipelineDashboard:
             self.recent_alerts = [f"{msg} ×{n}" if n > 1 else msg for n, msg in self._alert_counts.values()]
         self.update_view()
 
+    @staticmethod
+    def _format_eta(done: int, total: int, elapsed_s: float) -> str:
+        if done <= 0 or total <= done or elapsed_s < 3.0:
+            return ""
+        rate = done / elapsed_s
+        if rate <= 0:
+            return ""
+        rem = int((total - done) / rate)
+        if rem >= 3600:
+            return f"预计剩余 {rem // 3600}h{(rem % 3600) // 60:02d}m"
+        return f"预计剩余 {rem // 60:02d}:{rem % 60:02d}"
+
     def _status(self):
         run = self.observation
         counts, active = run.snapshot() if run else ({}, [])
@@ -726,17 +1180,20 @@ class PipelineDashboard:
         batch_text = (f"就绪 {ready} 批 · 编码 {counts.get('encoded', 0)} · 复用 {counts.get('reused', 0)}"
                       f" · 跳过 {counts.get('skipped', 0)} · 失败 {counts.get('failed', 0)}")
         detail = ""
+        active_lines: List[str] = []
         if phase in ("已取消", "失败"):
             detail = f"本轮确认保留 {ready} 批，可续跑"
         elif active and phase in ("流水处理", "渲染收尾中"):
-            idx, item = active[0]
             now = time.monotonic()
-            detail = f"批次 {idx} · {item['worker']} · 执行 {int(now - item['started'])} 秒"
-            if item.get("note"):
-                detail += f" · {item['note']}"
-            if "progress_at" in item:
-                detail += f" · 第 {item['frames']} 帧，{int(now - item['progress_at'])} 秒前推进"
-        return phase, counts, batch_text, detail
+            for idx, item in active[:3]:
+                line = f"批次 {idx} · {item['worker']} · 执行 {int(now - item['started'])} 秒"
+                if item.get("note"):
+                    line += f" · {item['note']}"
+                if "progress_at" in item:
+                    line += f" · 第 {item['frames']} 帧，{int(now - item['progress_at'])} 秒前推进"
+                active_lines.append(line)
+            detail = active_lines[0]
+        return phase, counts, batch_text, detail, active_lines
 
     def update_view(self, force: bool = False) -> None:
         if not self._paint_lock.acquire(blocking=force):
@@ -757,7 +1214,7 @@ class PipelineDashboard:
             if self.tracker:
                 if not force and time.monotonic() - self.tracker._last_report < self.tracker.interval_s:
                     return
-                phase, _, batches, detail = self._status()
+                phase, _, batches, detail, _ = self._status()
                 if force and self.observation:
                     detail = (detail + " · " if detail else "") + "run_id=" + self.observation.identity["run_id"]
                 self.tracker.heartbeat(self.prescreen_done, self.prescreen_total, self.analysis_done,
@@ -769,22 +1226,44 @@ class PipelineDashboard:
 
     def _generate_view(self) -> Panel:
         with self._lock:
-            phase, counts, batches, detail = self._status()
+            phase, counts, batches, detail, active_lines = self._status()
             wide = console.width >= 100
-            elapsed = int(time.monotonic() - self._start_time)
-            header = Text(f"日期: {self.date}   机位: {self.cam_name}   {phase}   {elapsed//60:02d}:{elapsed%60:02d}", style="bold cyan")
+            elapsed_f = max(0.0, time.monotonic() - self._start_time)
+            elapsed = int(elapsed_f)
+            batch_prefix = f"{self.batch_progress}   " if self.batch_progress else ""
+            header = Text(
+                f"{batch_prefix}日期: {self.date}   机位: {self.cam_name}   {phase}   {elapsed//60:02d}:{elapsed%60:02d}",
+                style="bold cyan",
+            )
             rows = Table.grid(padding=(0, 2))
             rows.add_column(no_wrap=True)
             rows.add_column()
-            rows.add_row("粗筛", f"{self.prescreen_done}/{self.prescreen_total} 个源文件")
+            prescreen_text = f"{self.prescreen_done}/{self.prescreen_total} 个源文件"
+            if self.last_prescreen_speed:
+                prescreen_text += f" · {self.last_prescreen_speed}"
+            if wide and phase == "流水处理" and self.prescreen_done < self.prescreen_total:
+                eta = self._format_eta(self.prescreen_done, self.prescreen_total, elapsed_f)
+                if eta:
+                    prescreen_text += f" · {eta}"
+            rows.add_row("粗筛", prescreen_text)
             analysis = f"已处理 {self.analysis_done}/{self.analysis_total} 个已发现文件" if self.analysis_total else "暂无待析文件"
             if self.analysis_cached:
                 analysis += f" · 沿用 {self.analysis_cached} 个已有结果"
+            if self.last_analysis_speed:
+                analysis += f" · {self.last_analysis_speed}"
             rows.add_row("精析", analysis)
             if self.render_enabled:
-                rows.add_row("批次渲染", batches)
+                render_row = batches
+                if self.last_render_speed:
+                    render_row += f" · {self.last_render_speed}"
+                rows.add_row("批次渲染", render_row)
                 if phase in ("流水处理", "渲染收尾中"):
-                    rows.add_row("调度", f"排队 {counts.get('queued', 0) + counts.get('retry', 0)} · 执行 {counts.get('running', 0)}")
+                    sched_text = f"排队 {counts.get('queued', 0) + counts.get('retry', 0)} · 执行 {counts.get('running', 0)}"
+                    if wide and self.render_total > 0 and self.render_done < self.render_total:
+                        r_eta = self._format_eta(self.render_done, self.render_total, elapsed_f)
+                        if r_eta:
+                            sched_text += f" · {r_eta}"
+                    rows.add_row("调度", sched_text)
                 gates = ("最终拼接中", "时钟校验与元数据生成中", "交付提交中", "已交付")
                 if phase in gates:
                     for i, label in enumerate(("最终拼接", "时钟与元数据", "交付提交")):
@@ -799,7 +1278,11 @@ class PipelineDashboard:
                 memory = f"   NVIDIA 0 整卡显存 {self._memory['used_mb']}/{self._memory['total_mb']} MiB" if self._memory else ""
                 elements.append(Text(f"粗筛队列 {self.prescreen_queue_size}   精析队列 {self.analysis_queue_size}"
                                      f"   NV 解码 {self.active_nv_decoders}/{self.max_nv_decoders}   {self.scheduler_state}{memory}", style="dim"))
-            if detail:
+            if active_lines:
+                shown = active_lines if wide else active_lines[:1]
+                for idx_line, line in enumerate(shown):
+                    elements.append(Text(line, style="bold" if idx_line == 0 else "cyan"))
+            elif detail:
                 elements.append(Text(detail, style="bold"))
             if self.observation and phase in ("已交付", "失败", "已取消", "分析完成"):
                 elements.append(Text("run_id=" + self.observation.identity["run_id"], style="dim"))

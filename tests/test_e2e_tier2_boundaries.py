@@ -6,6 +6,7 @@ Each feature in F1-F13 has exactly 5 dedicated boundary, stress, and edge case t
 import gc
 import math
 from pathlib import Path
+import subprocess
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -278,6 +279,16 @@ def test_t2_f04_05_ffmpeg_non_idr_seek_landing_normalization(tmp_path, mock_conf
     assert hasattr(trace, "energies")
     expected_frames = int(round((3.8 - 1.2) * 5.0))
     assert abs(len(trace.energies) - expected_frames) <= 2
+
+    shifted = tmp_path / "shifted.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(clip), "-c", "copy",
+                    "-output_ts_offset", "7", str(shifted)], check=True)
+    with av.open(str(shifted)) as container:
+        assert container.start_time == 7 * av.time_base
+    shifted_trace, count = detector._decode_file_window(
+        str(shifted), w_start=1.2, w_end=3.8, effective_fps=5.0)
+    assert count == len(trace)
+    assert shifted_trace.energies == trace.energies
 
 
 # ============================================================================

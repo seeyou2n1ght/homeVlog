@@ -159,6 +159,12 @@ def _audio_decode_timeout(file_duration: float) -> float:
     return max(120.0, min(max(0.0, float(file_duration or 0.0)) * 0.5, 900.0))
 
 
+def _detail_scale_filter(device, fps, width, height, color):
+    download = "" if device == "cpu" else "hwdownload,format=nv12,"
+    full_range = ":out_range=full" if color else ""
+    return f"fps={fps:.3f},{download}scale={width}:{height}{full_range}"
+
+
 class MotionDetector:
     def __init__(self, config: dict, decode_gpu: str = "cuda"):
         det = config.get("detection", {})
@@ -636,25 +642,21 @@ class MotionDetector:
         y_plane_bytes = w * h
         frame_size = (y_plane_bytes * 3) // 2 if use_color_yolo else y_plane_bytes
         pix_fmt = "yuvj420p" if use_color_yolo else "gray"
-        range_suffix = ":out_range=full" if use_color_yolo else ""
-        scale_range = ",scale=out_range=full" if use_color_yolo else ""
+        vf = _detail_scale_filter(self.decode_gpu, effective_fps, w, h, use_color_yolo)
 
         if self.decode_gpu == "cpu":
             from src.hardware.scheduler import get_disk_semaphore
             io_sem = get_disk_semaphore()
             cpu_threads = int(self.config.get("detection", {}).get("cpu_decode_threads", 4))
             hw_args = ["-threads", str(cpu_threads)] if cpu_threads > 0 else []
-            vf = f"fps={effective_fps:.3f},scale={w}:{h}{range_suffix}"
         elif self.decode_gpu == "qsv":
             from src.hardware.scheduler import get_qsv_semaphore
             io_sem = VideoLease(get_qsv_semaphore())
             hw_args = ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-            vf = f"fps={effective_fps:.3f},scale_qsv=w={w}:h={h},hwdownload,format=nv12{scale_range}"
         else:
             from src.hardware.scheduler import get_nvdec_semaphore
             io_sem = VideoLease(get_nvdec_semaphore())
             hw_args = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-            vf = f"fps={effective_fps:.3f},hwdownload,format=nv12,scale={w}:{h}{range_suffix}"
 
         io_path = _resolve_read_path(filepath)
         cmd = [
@@ -693,7 +695,9 @@ class MotionDetector:
         from src.core.utils import TEMP_DIR
         pipe_key = f"pipe_decode_{Path(filepath).name}_{time.monotonic()}"
         safe_stem = Path(filepath).stem.replace(" ", "_")
-        err_log = TEMP_DIR / f".pipe_decode_{safe_stem}_{os.getpid()}_{threading.get_ident()}.log"
+        runtime_dir = TEMP_DIR / "runtime"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        err_log = runtime_dir / f".pipe_decode_{safe_stem}_{os.getpid()}_{threading.get_ident()}.log"
         try:
             with open(err_log, "wb") as f_err:
                 try:
@@ -1241,7 +1245,9 @@ class MotionDetector:
         pipe_key = f"pipe_coarse_{Path(filepath).name}_{time.monotonic()}"
         safe_stem = Path(filepath).stem.replace(" ", "_")
         from src.core.utils import TEMP_DIR
-        err_log = TEMP_DIR / f".pipe_coarse_{safe_stem}_{os.getpid()}_{threading.get_ident()}.log"
+        runtime_dir = TEMP_DIR / "runtime"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        err_log = runtime_dir / f".pipe_coarse_{safe_stem}_{os.getpid()}_{threading.get_ident()}.log"
         watchdog_timeout = max(30.0, min(file_duration * 0.5, 120.0))
 
         proc = None
@@ -1550,8 +1556,11 @@ class MotionDetector:
         y_plane_bytes = w * h
         frame_size = (y_plane_bytes * 3) // 2 if use_color_yolo else y_plane_bytes
         pix_fmt = "yuvj420p" if use_color_yolo else "gray"
-        range_suffix = ":out_range=full" if use_color_yolo else ""
-        scale_range = ",scale=out_range=full" if use_color_yolo else ""
+        scale = _detail_scale_filter(self.decode_gpu, effective_fps, w, h, use_color_yolo)
+        # Keep source PTS through hardware seek, then sample on the window clock.
+        # Rewriting input timestamps before QSV decode can associate the wrong frame with a PTS.
+        seek_start = f"{w_start:.3f}"
+        vf = f"setpts=PTS-{seek_start}/TB,{scale}"
         window_duration = max(0.001, w_end - w_start)
 
         trace = MotionTrace(
@@ -1564,21 +1573,18 @@ class MotionDetector:
             io_sem = get_disk_semaphore()
             cpu_threads = int(self.config.get("detection", {}).get("cpu_decode_threads", 4))
             hw_args = ["-threads", str(cpu_threads)] if cpu_threads > 0 else []
-            vf = f"fps={effective_fps:.3f},scale={w}:{h}{range_suffix}"
         elif self.decode_gpu == "qsv":
             from src.hardware.scheduler import get_qsv_semaphore, VideoLease
             io_sem = VideoLease(get_qsv_semaphore())
             hw_args = ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-            vf = f"fps={effective_fps:.3f},scale_qsv=w={w}:h={h},hwdownload,format=nv12{scale_range}"
         else:  # cuda
             from src.hardware.scheduler import get_nvdec_semaphore, VideoLease
             io_sem = VideoLease(get_nvdec_semaphore())
             hw_args = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-            vf = f"fps={effective_fps:.3f},hwdownload,format=nv12,scale={w}:{h}{range_suffix}"
 
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-ss", f"{w_start:.3f}", "-to", f"{w_end:.3f}",
+            "-copyts", "-start_at_zero", "-ss", seek_start, "-to", f"{w_end:.3f}",
             *hw_args, "-i", _resolve_read_path(filepath),
             "-vf", vf, "-f", "rawvideo", "-pix_fmt", pix_fmt, "-",
         ]
@@ -1594,7 +1600,9 @@ class MotionDetector:
         pipe_key = f"pipe_window_{Path(filepath).name}_{w_start:.1f}_{time.monotonic()}"
         from src.core.utils import TEMP_DIR
         safe_stem = Path(filepath).stem.replace(" ", "_")
-        err_log = TEMP_DIR / f".pipe_win_{safe_stem}_{int(w_start)}_{os.getpid()}_{threading.get_ident()}.log"
+        runtime_dir = TEMP_DIR / "runtime"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        err_log = runtime_dir / f".pipe_win_{safe_stem}_{int(w_start)}_{os.getpid()}_{threading.get_ident()}.log"
 
         frames_decoded = 0
         dt = 1.0 / effective_fps
@@ -1851,6 +1859,7 @@ class MotionDetector:
         orig_gpu = self.decode_gpu
         with cm as device:
             effective_device = device if device else orig_gpu
+            self.last_leased_device = effective_device
             self.decode_gpu = effective_device
             try:
                 yield effective_device
@@ -2216,6 +2225,7 @@ class MotionDetector:
         - yolo_buffer: {frame_index: np.ndarray} 供 YOLO 流式验证复用的零拷贝帧池
         """
         self._analysis_start_offset = start_offset
+        self.last_leased_device = None
         if declared_duration is not None and duration_verified:
             file_duration = max(file_duration, declared_duration)
         # Filename spans are day-relative placement metadata, not media duration.

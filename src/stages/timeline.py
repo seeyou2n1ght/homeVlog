@@ -338,6 +338,11 @@ def src_offset_at_display(
     return s_mid + u
 
 
+def _segment_audio_clock(source_start: float, sample_rate: int, fades: str = "") -> str:
+    # A delayed first packet leaves leading silence on the video clock.
+    return f"asetpts=PTS-{source_start:.6f}/TB{fades},aresample={sample_rate}:first_pts=0"
+
+
 def build_retimed_audio(input_label, output_label, source_start, source_duration,
                         display_duration, ramp_info=None, sample_rate=48000):
     """Retain source audio on the shared display clock, with pitch-preserving tempo.
@@ -377,6 +382,10 @@ def build_retimed_audio(input_label, output_label, source_start, source_duration
             )
         else:
             tempo = []
+            # atempo keeps the first input PTS. Scale only the missing lead-in
+            # onto the display clock, then pad it at the output sample rate.
+            # This keeps tempo processing at the original sample rate.
+            start_pts = f"PTS-STARTPTS+(STARTPTS-{source_start+s0:.6f}/TB)/{speed:.9f}"
             # Each atempo stays <= 2 so FFmpeg blends rather than skips samples.
             while speed > 2.0:
                 tempo.append("atempo=2")
@@ -387,8 +396,8 @@ def build_retimed_audio(input_label, output_label, source_start, source_duration
             tempo.append(f"atempo={speed:.9f}")
             parts.append(
                 f"[{input_label}]atrim=start={source_start+s0:.6f}:end={source_start+s1:.6f},"
-                f"asetpts=PTS-STARTPTS,{','.join(tempo)},"
-                f"aformat=sample_rates={sample_rate},apad,atrim=end_sample={round((d1-d0)*sample_rate)},"
+                f"asetpts={start_pts},{','.join(tempo)},aresample={sample_rate}:first_pts=0,"
+                f"apad,atrim=end_sample={round((d1-d0)*sample_rate)},"
                 f"asetpts=N/SR/TB[{label}]"
             )
         outputs.append(f"[{label}]")
@@ -414,7 +423,7 @@ def build_timecode_drawtext_filter(
     """
     Build an FFmpeg drawtext filter string to burn surveillance wall-clock timecode into video.
     """
-    base_ts = int(start_unix)
+    base_ts = f"{start_unix:.6f}"
     box_flag = 1 if box else 0
     font_opt = ""
     if font_file:
@@ -1071,7 +1080,7 @@ def build_concat_filter(
     # back to full-frame video and erase the decode saving.
     scale_filter = scale_core if preselected_static else f"{scale_core},fps={output_fps}"
 
-    if simple_dynamic and len(timeline) == 1 and timeline[0].state in ("DYNAMIC", "DYNAMIC_AUDIO"):
+    if simple_dynamic and not timecode_osd and len(timeline) == 1 and timeline[0].state in ("DYNAMIC", "DYNAMIC_AUDIO"):
         seg = timeline[0]
         dur = compute_display_plans(timeline, output_fps=output_fps)[0][0]
         row = next((r for r in rows if r.get("filepath") == seg.filepath), None)
@@ -1085,7 +1094,7 @@ def build_concat_filter(
         if has_audio:
             audio = (
                 f"[0:a]atrim=start={seg.start_in_file:.3f}:end={seg.end_in_file:.3f},"
-                f"asetpts=PTS-STARTPTS,aformat=sample_rates={audio_sample_rate},"
+                f"{_segment_audio_clock(seg.start_in_file, audio_sample_rate)},"
                 f"apad,atrim=end_sample={round(dur*audio_sample_rate)},"
                 f"asettb=1/{audio_sample_rate},asetpts=N[a]"
             )
@@ -1291,10 +1300,12 @@ def build_concat_filter(
                 file_start_unix = ts_to_unix(row["file_start_time"])
             elif base_date:
                 file_start_unix = ts_to_unix(base_date + "000000")
-            seg_start_unix = file_start_unix + source_s
+            # drawtext sees the input PTS before segment retiming, including
+            # the trim start on both native and virtual input clocks.
+            input_origin_unix = file_start_unix + source_s - s
             default_font = "C:/Windows/Fonts/arial.ttf" if (os.name == "nt" and Path("C:/Windows/Fonts/arial.ttf").exists()) else None
             osd_filter = build_timecode_drawtext_filter(
-                start_unix=seg_start_unix,
+                start_unix=input_origin_unix,
                 font_size=timecode_font_size,
                 font_color=timecode_font_color,
                 font_file=default_font,
@@ -1320,8 +1331,8 @@ def build_concat_filter(
                 else:
                     afade_str = ""
                 parts_a.append(
-                    f"[{audio_idx}:a]atrim=start={source_s:.3f}:end={source_e:.3f},asetpts=PTS-STARTPTS{afade_str},"
-                    f"aformat=sample_rates={audio_sample_rate},apad,"
+                    f"[{audio_idx}:a]atrim=start={source_s:.3f}:end={source_e:.3f},"
+                    f"{_segment_audio_clock(source_s, audio_sample_rate, afade_str)},apad,"
                     f"atrim=end_sample={round(display_dur*audio_sample_rate)},asetpts=N/SR/TB[a{seg_count}]"
                 )
             else:

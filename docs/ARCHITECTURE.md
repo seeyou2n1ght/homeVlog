@@ -1,102 +1,12 @@
 # HomeVlog Architecture
 
-本文档描述 HomeVlog **当前有效的系统架构、数据契约、模块边界与关键运行时不变量**。
-
-它回答：
-
-> 系统现在如何工作，以及哪些架构约束不能被局部修改破坏。
-
-历史架构决策与演进原因记录于：
-
-```text
-docs/DECISIONS.md
-```
-
-测试策略、质量验收准则与硬件隔离测试记录于：
-
-```text
-docs/TESTING.md
-```
-
-当前交付状态与已知问题记录于（性能实测统一见BENCHMARK，验证策略见TESTING）：
-
-```text
-docs/PROGRESS.md
-```
-
----
-
 # 1. Architecture Principles
 
-HomeVlog 面向长时间家庭监控素材，将全天录像分析、筛选并浓缩为可观看的 Vlog。
+- 预筛与精析复用已解码帧。运动分析读取灰度，YOLO 消费有界内存池中的候选 JPEG。
+- 局部媒体故障记录原因并隔离。时间轴、批次或交付完整性受影响时，停止发布并保留恢复材料。
+- 分段、字幕与源时间映射从同一展示计划派生。渲染批次先写临时媒体，验证后原子发布，续跑时重新校验再复用。
 
-架构设计遵循以下核心原则。
-
-## 1.1 Single-Pass Decode
-
-同一阶段内应尽可能复用一次解码产生的数据，避免为运动分析、YOLO 验证等消费者重复执行完整视频解码。
-
-新的分析消费者优先接入现有分析数据流，而不是独立重新读取和解码源媒体。
-
----
-
-## 1.2 In-Memory Intermediate Data
-
-分析阶段产生的候选帧优先以内存压缩表示流转。
-
-当前候选帧采用 JPEG bytes 形式保存在受限内存池中，并直接供后续 YOLO 批推理消费。
-
-分析候选帧在内存中流转，渲染阶段仅持久化事务性媒体批次和最终产物。
-
----
-
-## 1.3 Fault-Tolerant Processing
-
-NAS 网络抖动、源视频损坏、Seek 失败和提前 EOF 均属于预期运行条件。
-
-局部失败原则上应：
-
-```text
-detect
-→ record diagnostics
-→ isolate failed unit
-→ degrade or skip safely
-→ continue pipeline
-```
-
-但任何可能破坏以下性质的异常不得静默忽略：
-
-- 时间轴完整性；
-- 批次完整性；
-- 最终输出可播放性；
-- 数据库状态一致性。
-
----
-
-## 1.4 Deterministic Output
-
-分析结果、展示时长、字幕、渲染批次和最终输出必须能够从相同输入状态确定性重建。
-
-系统不得依赖未持久化的隐式会话状态决定最终时间轴。
-
----
-
-## 1.5 Resumable Execution
-
-长时间任务应以可验证、可恢复的工作单元推进。
-
-渲染批次是独立事务单元：
-
-```text
-render temporary output
-→ validate
-→ atomic promote
-→ persist completion
-```
-
-有效批次在普通重启或清理流程中不得被删除。
-
----
+[当前状态](PROGRESS.md) · [决策沿革](DECISIONS.md) · [验证方法](TESTING.md) · [性能证据](BENCHMARK.md)
 
 # 2. System Pipeline
 
@@ -189,61 +99,21 @@ SQLite 运行于 WAL 模式，并配置连接与锁等待策略以支持多 Work
 
 ### Metadata Contract
 
-Scanner 只负责低成本文件发现与可直接从路径或文件系统获得的信息。
-
-同路径重复登记可以跳过。数据库写入故障中止本轮扫描，已提交的切片在下次扫描时复用。目录日志记录首条目等待、累计枚举等待和整目录耗时，后者包含逐文件处理。
-
-`src/stages/scanner.py` 不负责昂贵的媒体探测。
-
-媒体时长等需要解码或媒体解析才能获得的信息，应在后续分析阶段懒加载并持久化。
-
----
+扫描从路径和文件系统获取发现信息，按 256 条提交，目录尾部提交剩余条目。重复路径跳过，写库失败中止扫描；后续运行复用已提交条目。目录日志分别记录首条目等待、剔除处理时间的枚举等待，以及包含逐条处理的总耗时。文件名跨度是标称时长，实际媒体时长与音轨在分析阶段懒加载并持久化。
 
 ## 3.2 `segments`
 
-记录源媒体内部的时间区间及其语义。
+每条分段通过外键关联原片，按 `(file_id, start_time, end_time)` 唯一标识。时长按起止差计算；删除原片记录时级联删除分段。唯一约束已覆盖按文件和起点查询，状态另有索引。时间轴消费这些分段。表定义见 [database.py](../src/core/database.py)。
 
-`segments` 表已收敛为纯粹的 9 字段关系表，`duration` 动态通过 SQL `(end_time - start_time)` 计算，外键约束级联生效：
-
-```sql
-CREATE TABLE segments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id INTEGER NOT NULL REFERENCES file_tasks(id) ON DELETE CASCADE,
-    start_time REAL NOT NULL,
-    end_time REAL NOT NULL,
-    state TEXT NOT NULL,
-    max_energy REAL,
-    avg_confidence REAL,
-    file_start_offset REAL,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX idx_segments_file ON segments(file_id);
-CREATE INDEX idx_segments_file_time ON segments(file_id, start_time);
-CREATE INDEX idx_segments_state ON segments(state);
-```
-
-核心状态包括：
-
-```text
-STATIC
-DYNAMIC
-DYNAMIC_AUDIO
-PRESENCE
-MICRO_MOTION
-NIGHT_STATIONARY
-```
-
-Timeline 层消费 `segments`，而不是重新执行运动分析。
-
----
-
-## 3.3 Elimination of Review Overrides and Schema Simplification
+## 3.3 Schema Versioning, Delivery Summary and Temp Layout
 
 根据 ADR0082，人工标注与重渲工作台、主动学习反馈和 `visual_features` 已退役。`human_reviews` 是独立历史事实表，仅供历史基准导入及核对。生产分析和时间轴不读取此表，数据库也不再通过触发器维护它。
 
-新库以 5 张业务表初始化。旧库不做自动迁移，切换时先保留旧数据库和交付资产的备份，再在隔离目录初始化新库并重新扫描。
+兼容库在写模式打开时按 `PRAGMA user_version` 迁移。v1 删除重复索引，并在 `render_tasks` 保存交付摘要，成片移走后仍可查询。v2 用 `pending_reanalysis` 按日期机位登记重析，登记与重置在日期租约内同一事务完成。交付成功或仅分析成功后清除标记，中断时可由 `--failed` 找回。旧式 `analysis_segments` 或按路径关联的分段表需要另行备份重建。
 
----
+`--status` 与 `--dry-run` 通过只读连接查询。`--migrate-root` 在事务中更新源路径并保留物理通道，目标身份冲突时回滚。迁移后清除源指纹、音轨和已验证时长，恢复文件名标称范围；已交付日期仍需显式允许覆盖。
+
+批次媒体及其清单位于 `temp/` 根目录；原片副本在 `temp/staging/`。EDL、解码日志、滤镜脚本和预编码 AAC 使用 `temp/runtime/`。最终拼接清单与候选 MP4 同目录，终止未确认时按交付恢复规则保留。[ADR0095](DECISIONS.md)
 
 ## 3.4 Camera Registry
 
@@ -349,7 +219,9 @@ Prescreen 使用空间能量分布而不仅是全局平均差分判断运动。
 
 # 6. Analysis Architecture
 
-需要进一步判断的素材进入 Analysis Pipeline。开启 `render.local_staging_enabled` 时，分析入口可将源切片顺序暂存至 `temp/staging/`（带引用计数与 8 GiB 有界 LRU 淘汰）供分析视频/音频、Tier-1/2 窗口与后续批次渲染复用，原始源路径仍作为元数据、指纹与日志身份；并发音频读流通过共享 `cancel_event` 与托管 FFmpeg 生命周期对齐退出（[ADR0094](DECISIONS.md)）。
+需要进一步判断的素材进入 Analysis Pipeline。开启 `render.local_staging_enabled` 时，分析入口可将源切片顺序暂存至 `temp/staging/`（8 GiB 预算包含在途复制，按文件修改时间优先淘汰未固定副本）供分析视频/音频、Tier-1/2 窗口与后续批次渲染复用，原始源路径仍作为元数据、指纹与日志身份；并发音频读流通过共享 `cancel_event` 与托管 FFmpeg 生命周期对齐退出（[ADR0094](DECISIONS.md)）。
+
+精析使用同一套 FFmpeg 缩放处理 CUDA 与 QSV 下载的帧，包括窗口解码。暂存按原片路径、大小及纳秒修改时间区分版本，预算含未完成的复制。源身份从预筛传至分析提交，批次正式发布前也复核原片身份。实际分析租约及后台音频的取消、调度契约见 [ADR0096](DECISIONS.md)。 续跑预筛时还需核对前片状态，交付提交前需核对每条参与原片的分析指纹。取消后仍存活的工作线程继续占用本轮的内核锁，见 [ADR0097](DECISIONS.md)。
 
 核心数据路径为：
 
@@ -371,21 +243,7 @@ decoded grayscale frame
 
 ## 6.1 Grayscale Analysis Contract
 
-运动分析管道使用单通道灰度帧。
-
-输出尺寸契约为：
-
-```text
-width × height
-```
-
-而不是：
-
-```text
-width × height × 3
-```
-
-不要在 FFmpeg / decoder 输出 RGB/BGR 后再执行 CPU 灰度转换，除非新的实现经过明确基准验证并更新相关架构决策。当启用 YOLO 时（`yolo.enabled=true` 且分析分辨率宽高为偶数），管道与活跃窗口解码输出 `yuvj420p`（`scale=out_range=full`；其中 CUDA 路径先 `fps` 抽帧并 `hwdownload,format=nv12`，再走抗锯齿 `swscale`，避免 `scale_cuda` 6× 缩放在蚊帐/织物纹理下产生莫尔条纹与虚假运动/目标误检，见 ADR0090）：`MotionTrace` / `FramePool` 直接切片消费首平面 `Y`（`width × height` 8-bit 全范围灰度，零多余灰度转换开销），仅抽样送检帧经 `COLOR_YUV2BGR_I420` 编码为内存 JPEG（q=85）存入 `yolo_buffer`，兼顾高召回彩色目标识别与低内存预算（ADR0089）。当关闭 YOLO 时管道维持 `-pix_fmt gray`。
+运动分析消费 `width × height` 的 8 位全范围灰度。启用 YOLO 且宽高均为偶数时，全片与窗口精析使用 `yuvj420p`，运动检测读取 Y 平面，仅将送检帧转为 BGR 并编码为内存 JPEG。关闭 YOLO 时使用 `gray`。CUDA 与 QSV 经相同的软件缩放滤镜，窗口按源时间定位后采样（ADR0089、ADR0096）。
 
 阈值算法的规范输入是 8 位全范围灰度。只有 `yuvj420p` 首平面与 PyAV `gray` 帧可直接读取 Y 平面；limited-range YUV、10 位 YUV 和 RGB 必须经共享 `video_frame_to_gray()` 转换，Prescreen 与 Analysis 不得维护不同的像素解释。
 
@@ -604,7 +462,7 @@ Scheduler 可以根据：
 
 # 9. FFmpeg Process Lifecycle
 
-跨日期准入（ADR0068）：require_cleanups在现有Registry锁内复用原生证据回收；deferred或尚未交回的启动认领仍存在时拒绝新流水线并保留中断。reset_interrupted在同一锁内完成该核对后才清中断，构造器在调度器/UI创建前调用；公开process_date_cam在认领/交付恢复/业务改写前核对，无待恢复包的历史COMPLETED保留纯只读跳过。批量入口在临时清理/扫描前核对；CLI重析、清理、配置重载与会写任务的dry-run也先核对。streaming/render/concat/companion的MediaTerminationUnconfirmed必须保留类型到跨组循环，记录失败异常不得掩盖它；当前组计失败、后续组保留remaining，已可回收也不继续本轮。普通失败仍可继续。确认回收后显式新执行才可恢复；未知读者可能占用的candidate保留，旧正式包不改。
+跨日期准入（ADR0068）：require_cleanups在现有Registry锁内复用原生证据回收；deferred或尚未交回的启动认领仍存在时拒绝新流水线并保留中断。reset_interrupted在同一锁内完成该核对后才清中断，构造器在调度器/UI创建前调用；公开process_date_cam在认领/交付恢复/业务改写前核对，无待恢复包的历史COMPLETED保留纯只读跳过。批量入口在临时清理/扫描前核对；CLI 写操作和显式传入 `--config` 的命令先核对；默认配置下的状态查询与只读预览跳过此门禁。streaming/render/concat/companion的MediaTerminationUnconfirmed必须保留类型到跨组循环，记录失败异常不得掩盖它；当前组计失败、后续组保留remaining，已可回收也不继续本轮。普通失败仍可继续。确认回收后显式新执行才可恢复；未知读者可能占用的candidate保留，旧正式包不改。
 
 回收锁顺序：Registry持锁归还原FileBudget时，等待者不得反向持budget.condition查询Registry取消标记。FileBudget在condition外核对取消，票据/加权余量/等待通知仍在原condition内维护；取消/超时移除原票据，不增加调度器、预算或后台线程。
 
@@ -697,6 +555,8 @@ Wall-clock mapping
 
 流式批次与伴随资产均使用 `build_timeline_from_rows(..., resolve_presence=False)`：按文件独立构造，不重新进行跨文件 presence 分类/合并。伴随资产生成只读数据库。重叠区间归一化由 timeline 共用实现按文件独立处理；变速过渡不跨源文件边界，避免批次大小影响展示计划。
 
+成片映射按本次成功渲染或复用的实际批次号记录接缝。延迟音轨的前导静音与画面叠字都使用源片段时钟，见 [ADR0098](DECISIONS.md)。
+
 成片映射绑定计划fps而非容器平均fps：复用disk预算遍历视频访问单元，PTS排序处理B帧，数量必须等于计划帧数，所有PTS必须落在计划整数帧网格（最多一个time_base tick舍入、原点最多一帧）。媒体大小/mtime验证前后不变才发布身份；mapping.fps与media_identity.fps相等。该过程只读取封装包，不解码画面，不替代完整A/V/画质验收；无法对应一包一帧的封装布局拒绝绑定。旧交付查询可返回不可用映射；新交付必须AVAILABLE才生成字幕/元数据，否则沿已有失败路径阻止正式发布及COMPLETED，保留旧资产及有效批次（ADR0054）。
 
 ---
@@ -755,7 +615,7 @@ start_offset + file_duration
 | 维度 | 字段名称 | 物理基准点 | 典型取值 | 业务消费场景 |
 | :--- | :--- | :--- | :--- | :--- |
 | **日内绝对时间** | `start_time` / `end_time` | 当天 `00:00:00` 起算的绝对秒数 | `65373.5s` (折合 18:09:33.5) | 24小时全局时间轴排序、拼接剪辑 (`concat`)、跨视频全局去重。 |
-| **文件相对时间** | `local_t` | 单个物理文件 `0.0s` 起算的时间 | `259.5s` | 所有针对单文件的 FFmpeg 抽帧、PyAV 寻道、WebP 动图截取。 |
+| **文件相对时间** | `local_t` | 单个物理文件 `0.0s` 起算的时间 | `259.5s` | 所有针对单文件的 FFmpeg 抽帧、PyAV 寻道。 |
 | **真实墙钟时间** | `clock_time` | 真实人类世界挂钟时分秒 | `18:09:33` | 界面刻度尺、标签徽标、SRT 字幕展示。 |
 
 ### 换算公式与寻道防御

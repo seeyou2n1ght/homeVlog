@@ -592,12 +592,14 @@ def _build_night_sparse_input_args(
 STAGING_MAX_CACHE_BYTES = 8 * 1024**3
 _staging_locks: dict[str, threading.Lock] = {}
 _staging_pins: dict[Path, int] = {}
-_staged_by_source: dict[str, tuple[Path, int]] = {}
+_staging_reservations: dict[Path, int] = {}
 _staging_registry_lock = threading.Lock()
 
 
-def _source_stage_key(source: str | Path) -> str:
-    return os.path.normcase(os.path.abspath(str(source)))
+def _staged_path(source: Path, stat) -> Path:
+    identity = f"{source.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    return TEMP_DIR / "staging" / f"{digest}{source.suffix}"
 
 
 def _get_stage_lock(digest: str) -> threading.Lock:
@@ -607,203 +609,143 @@ def _get_stage_lock(digest: str) -> threading.Lock:
         return _staging_locks[digest]
 
 
-def _evict_unpinned_staged(stage_dir: Path, reserve_bytes: int, max_cache_bytes: int | None = None) -> None:
-    """Evict oldest unpinned staged files when temp/staging exceeds its bounded byte budget."""
-    limit = STAGING_MAX_CACHE_BYTES if max_cache_bytes is None else max_cache_bytes
-    try:
-        entries: list[tuple[float, int, Path]] = []
-        total_bytes = 0
-        for item in stage_dir.iterdir():
-            if not item.is_file() or item.name.endswith(".part"):
-                continue
-            try:
-                st = item.stat()
-            except OSError:
-                continue
-            total_bytes += st.st_size
-            entries.append((st.st_mtime, st.st_size, item))
-    except OSError:
-        return
-
-    if total_bytes + reserve_bytes <= limit:
-        return
-
-    entries.sort(key=lambda rec: rec[0])
-    for _, size, path in entries:
-        if total_bytes + reserve_bytes <= limit:
+def _reserve_staging(partial: Path, size: int) -> bool:
+    """Caller holds registry lock. Count in-flight copies at their full reserved size."""
+    limit = STAGING_MAX_CACHE_BYTES
+    stage_dir = partial.parent
+    outstanding = sum(n for path, n in _staging_reservations.items() if path.parent == stage_dir)
+    if size + outstanding > limit or shutil.disk_usage(stage_dir).free < size + outstanding + 2 * 1024**3:
+        return False
+    total = size + outstanding
+    candidates = []
+    for path in stage_dir.iterdir():
+        if path in _staging_reservations or not path.is_file():
+            continue
+        stat = path.stat()
+        total += stat.st_size
+        # Only evict a cache entry named by _staged_path, including abandoned partials.
+        stem = path.with_suffix("").stem if path.suffix == ".part" else path.stem
+        if len(stem) == 16 and all(ch in "0123456789abcdef" for ch in stem) and not _staging_pins.get(path):
+            candidates.append((stat.st_mtime_ns, path, stat.st_size))
+    if total - sum(item[2] for item in candidates) > limit:
+        return False
+    for _, path, length in sorted(candidates):
+        if total <= limit:
             break
-        with _staging_registry_lock:
-            if _staging_pins.get(path, 0) > 0:
-                continue
-            stale_keys = [k for k, (p, _) in _staged_by_source.items() if p == path]
-            for k in stale_keys:
-                _staged_by_source.pop(k, None)
-        try:
-            path.unlink(missing_ok=True)
-            total_bytes -= size
-        except OSError:
-            pass
+        path.unlink()
+        total -= length
+    _staging_reservations[partial] = size
+    return True
 
 
-def pin_staged_source(staged: Path | None) -> Path | None:
-    """Increment active-reader pin count on a staged file to protect it from LRU eviction/unlink."""
-    if staged is None:
+def _cached_stage(staged: Path, expected_size: int, pin: bool) -> Path | None:
+    """Caller holds registry lock so lookup and pin cannot race eviction."""
+    try:
+        if staged.stat().st_size != expected_size:
+            return None
+    except FileNotFoundError:
         return None
-    with _staging_registry_lock:
+    if pin:
         _staging_pins[staged] = _staging_pins.get(staged, 0) + 1
     return staged
 
 
-def release_staged_source(target: str | Path | None, *, unlink_if_unpinned: bool = False) -> bool:
-    """Release an active-reader pin and optionally unlink the staged copy when refcount hits zero."""
-    if target is None:
-        return False
-    staged: Path | None = None
-    if isinstance(target, Path):
-        with _staging_registry_lock:
-            if target in _staging_pins or any(p == target for p, _ in _staged_by_source.values()):
-                staged = target
+def pin_staged_source(staged: Path | None) -> Path | None:
     if staged is None:
-        staged = get_staged_source(target)
-    if staged is None and isinstance(target, Path):
-        staged = target
-    if staged is None:
-        return False
+        return None
+    with _staging_registry_lock:
+        if staged.parent != TEMP_DIR / "staging" or not staged.is_file():
+            return None
+        _staging_pins[staged] = _staging_pins.get(staged, 0) + 1
+        return staged
 
-    should_unlink = False
+
+def release_staged_source(staged: Path | None, *, unlink_if_unpinned: bool = False) -> bool:
+    """Release only a pin issued for a staged copy. Raw source paths never get unlinked."""
     with _staging_registry_lock:
         count = _staging_pins.get(staged, 0)
+        if not count:
+            return False
         if count > 1:
             _staging_pins[staged] = count - 1
-        else:
-            _staging_pins.pop(staged, None)
-            if unlink_if_unpinned:
-                should_unlink = True
-                stale_keys = [k for k, (p, _) in _staged_by_source.items() if p == staged]
-                for k in stale_keys:
-                    _staged_by_source.pop(k, None)
-    if should_unlink:
-        try:
-            staged.unlink(missing_ok=True)
-            return True
-        except OSError:
             return False
-    return False
+        del _staging_pins[staged]
+        if unlink_if_unpinned:
+            try:
+                staged.unlink(missing_ok=True)
+                return True
+            except OSError:
+                logger.warning("Staged copy retained after release: %s", staged.name, exc_info=True)
+        return False
 
 
-def get_staged_source(source: str | Path) -> Path | None:
-    """Return local staged path if source was pre-staged and intact, else None."""
-    key = _source_stage_key(source)
-    with _staging_registry_lock:
-        cached = _staged_by_source.get(key)
-    if cached is not None:
-        staged_path, expected_size = cached
-        try:
-            if staged_path.is_file() and staged_path.stat().st_size == expected_size:
-                return staged_path
-        except OSError:
-            pass
-        with _staging_registry_lock:
-            if _staged_by_source.get(key) == cached:
-                _staged_by_source.pop(key, None)
-
-    source_path = Path(source)
+def get_staged_source(source: str | Path, *, pin: bool = False) -> Path | None:
+    """Look up only the current source generation."""
+    path = Path(source)
     try:
-        source_stat = source_path.stat()
+        stat = path.stat()
+        staged = _staged_path(path, stat)
+        with _staging_registry_lock:
+            return _cached_stage(staged, stat.st_size, pin)
     except OSError:
         return None
-    stage_dir = TEMP_DIR / "staging"
-    identity = f"{source_path.resolve()}:{source_stat.st_size}:{source_stat.st_mtime_ns}"
-    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-    staged = stage_dir / f"{digest}{source_path.suffix}"
-    if staged.exists() and staged.stat().st_size == source_stat.st_size:
-        with _staging_registry_lock:
-            _staged_by_source[key] = (staged, source_stat.st_size)
-        return staged
-    return None
 
 
 def _stage_source_for_render(
-    source: str | Path,
-    *,
-    needed=None,
-    pin: bool = False,
-    stage_label: str = "render_stage",
+    source: str | Path, *, needed=None, pin: bool = False, stage_label: str = "render_stage",
 ) -> Path | None:
-    """Sequentially stage one NAS clip into bounded local NVMe cache for analysis & render reuse."""
+    """Keep admission and promotion atomic without serializing independent copies."""
     source_path = Path(source)
     try:
-        source_stat = source_path.stat()
+        stat = source_path.stat()
+        staged = _staged_path(source_path, stat)
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        partial = staged.with_suffix(staged.suffix + ".part")
+        with _get_stage_lock(staged.stem):
+            if needed is not None and not needed():
+                return None
+            with _staging_registry_lock:
+                cached = _cached_stage(staged, stat.st_size, pin)
+                if cached is not None:
+                    return cached
+                if not _reserve_staging(partial, stat.st_size):
+                    return None
+            try:
+                from src.hardware.scheduler import get_disk_semaphore
+                disk = get_disk_semaphore()
+                if not acquire_with_retry(disk, timeout=30.0, retries=6):
+                    logger.warning("Staging I/O admission failed for %s", source_path.name)
+                    return None
+                started = time.monotonic()
+                try:
+                    shutil.copyfile(source_path, partial)
+                    after = source_path.stat()
+                    if (after.st_mtime_ns != stat.st_mtime_ns or after.st_size != stat.st_size
+                            or partial.stat().st_size != stat.st_size):
+                        raise OSError("Source identity changed while staging")
+                    with _staging_registry_lock:
+                        partial.replace(staged)
+                        del _staging_reservations[partial]
+                        if pin:
+                            _staging_pins[staged] = _staging_pins.get(staged, 0) + 1
+                finally:
+                    disk.release()
+            finally:
+                with _staging_registry_lock:
+                    _staging_reservations.pop(partial, None)
+                    partial.unlink(missing_ok=True)
+        elapsed = max(0.001, time.monotonic() - started)
+        size_mb = stat.st_size / 1024**2
+        get_perf().add(PerfRecord(
+            stage=stage_label, file=source_path.name, gpu="cpu", duration=elapsed,
+            extra={"size_mb": size_mb, "speed_mb_s": round(size_mb / elapsed, 1)},
+            start_time=round(started, 3), end_time=round(started + elapsed, 3),
+        ))
+        return staged
     except OSError as exc:
         raise_if_storage_unavailable(str(source_path), str(exc), cause=exc)
-        logger.warning("render staging cannot stat %s: %s", source_path, exc)
+        logger.warning("Staging unavailable for %s: %s", source_path.name, exc)
         return None
-
-    stage_dir = TEMP_DIR / "staging"
-    try:
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        _evict_unpinned_staged(stage_dir, source_stat.st_size)
-        free_bytes = shutil.disk_usage(stage_dir).free
-    except OSError as exc:
-        logger.warning("render staging directory unavailable: %s", exc)
-        return None
-    if free_bytes < source_stat.st_size + 2 * 1024**3:
-        logger.warning(
-            "render staging skipped for %s: local free space below 2GB reserve",
-            source_path.name,
-        )
-        return None
-
-    identity = f"{source_path.resolve()}:{source_stat.st_size}:{source_stat.st_mtime_ns}"
-    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-    staged = stage_dir / f"{digest}{source_path.suffix}"
-    partial = staged.with_suffix(staged.suffix + ".part")
-    key = _source_stage_key(source_path)
-
-    with _get_stage_lock(digest):
-        if needed is not None and not needed():
-            return None
-        if staged.exists() and staged.stat().st_size == source_stat.st_size:
-            with _staging_registry_lock:
-                _staged_by_source[key] = (staged, source_stat.st_size)
-                if pin:
-                    _staging_pins[staged] = _staging_pins.get(staged, 0) + 1
-            return staged
-
-        from src.hardware.scheduler import get_disk_semaphore
-        disk_sem = get_disk_semaphore()
-        acquired = acquire_with_retry(disk_sem, timeout=30.0, retries=6)
-        if not acquired:
-            logger.warning("render staging I/O admission failed for %s", source_path.name)
-            return None
-        t0 = time.monotonic()
-        try:
-            partial.unlink(missing_ok=True)
-            shutil.copyfile(source_path, partial)
-            if partial.stat().st_size != source_stat.st_size:
-                raise OSError("staged file size differs from source")
-            partial.replace(staged)
-            with _staging_registry_lock:
-                _staged_by_source[key] = (staged, source_stat.st_size)
-                if pin:
-                    _staging_pins[staged] = _staging_pins.get(staged, 0) + 1
-            dur = round(time.monotonic() - t0, 3)
-            size_mb = round(source_stat.st_size / 1024**2, 1)
-            get_perf().add(PerfRecord(
-                stage=stage_label, file=source_path.name, gpu="cpu",
-                duration=dur,
-                extra={"size_mb": size_mb, "speed_mb_s": round(size_mb / max(0.001, dur), 1)},
-                start_time=round(t0, 3),
-                end_time=round(time.monotonic(), 3),
-            ))
-            return staged
-        except OSError as exc:
-            partial.unlink(missing_ok=True)
-            raise_if_storage_unavailable(str(source_path), str(exc), cause=exc)
-            logger.warning("render staging failed for %s; using source directly: %s", source_path.name, exc)
-            return None
-        finally:
-            disk_sem.release()
 
 
 def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cfg, out_cfg, audio_cfg, date, cam_index, rows, *, config=None, inspect_only=False, cache_observer=None, cpu_decode=False, inspect_fallback=False):
@@ -898,7 +840,7 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
             dynamic_coalesce_gap_s=render_cfg.get("dynamic_coalesce_gap_s", 20.0),
             dynamic_window_max_s=render_cfg.get("dynamic_window_max_s", 600.0),
         )
-        descriptor_path = TEMP_DIR / f"_edl_batch{bi}_{date}_cam{cam_index}.ffconcat"
+        descriptor_path = TEMP_DIR / "runtime" / f"_edl_batch{bi}_{date}_cam{cam_index}.ffconcat"
 
         def _prepare_virtual_input():
             nonlocal staged_source
@@ -955,7 +897,7 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
             has_file_audio = any(r.get("has_audio") for r in rows if r.get("filepath") in files)
             cpu_nvenc_threads = int(render_cfg.get("cpu_nvenc_decode_threads", 6)) if enc_for_batch == "cpu_nvenc" else 0
             if night_sparse_plan.has_dense:
-                descriptor_path = TEMP_DIR / f"_edl_dense_batch{bi}_{date}_cam{cam_index}.ffconcat"
+                descriptor_path = TEMP_DIR / "runtime" / f"_edl_dense_batch{bi}_{date}_cam{cam_index}.ffconcat"
 
             def _prepare_night_sparse_input():
                 nonlocal staged_source
@@ -992,7 +934,7 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
         def _prepare_direct_input():
             nonlocal staged_source
             if is_all_dynamic_direct:
-                staged_source = pin_staged_source(get_staged_source(files[0]))
+                staged_source = get_staged_source(files[0], pin=True)
             else:
                 staged_source = _stage_source_for_render(files[0], pin=True)
             return True
@@ -1077,6 +1019,8 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
         else (night_sparse_plan.edl_text or "night-sparse-only-v1" if night_sparse_plan is not None else "")
     )
 
+    analysis_rows = [r for r in rows if r.get("filepath") in files and r.get("processing_fingerprint")]
+
     def run_fallback(probe_only, observer):
         fallback_scale = "cuda_passthrough" if enc_for_batch == "nv" else ("qsv" if enc_for_batch == "qsv" else "cpu")
         fallback_fc = build_concat_filter(
@@ -1103,7 +1047,7 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
             date, cam_index, config=cfg, batch_idx=bi, pure_static_files=set(),
             expected_duration=expected_duration,
             fingerprint_salt="virtual-fallback-v1",
-            inspect_only=probe_only, cache_observer=observer,
+            inspect_only=probe_only, cache_observer=observer, analysis_rows=analysis_rows,
         )
 
     def compatible_cached_batch():
@@ -1138,6 +1082,7 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
             fingerprint_salt=fingerprint_salt, prepare_input=prepare_input,
             inspect_only=inspect_only, cache_observer=cache_observer,
             audio_plan=audio_plans[0] if audio_plans else None, alternate_cache=compatible_cached_batch,
+            analysis_rows=analysis_rows,
         )
         if inspect_only and inspect_fallback and (virtual_enabled or night_sparse_plan is not None):
             run_fallback(True, cache_observer)
@@ -1170,8 +1115,6 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
         if not inspect_only and not retain_inputs:
             if staged_source is not None:
                 release_staged_source(staged_source, unlink_if_unpinned=True)
-            elif len(files) == 1:
-                release_staged_source(files[0], unlink_if_unpinned=True)
 
 
 def _prepare_grouped_audio(input_file, plan, pcm_path, script_path):
@@ -1218,7 +1161,7 @@ def _prepare_grouped_audio(input_file, plan, pcm_path, script_path):
     return True
 
 
-def _run_batch_render(input_files, filter_complex, output_path, encoder, fps, out_cfg, audio_cfg, date, cam_index, batch_idx=0, pure_static_files=None, expected_duration=None, input_args=None, fingerprint_salt="", prepare_input=None, config=None, inspect_only=False, cache_observer=None, audio_plan=None, alternate_cache=None) -> str | None:
+def _run_batch_render(input_files, filter_complex, output_path, encoder, fps, out_cfg, audio_cfg, date, cam_index, batch_idx=0, pure_static_files=None, expected_duration=None, input_args=None, fingerprint_salt="", prepare_input=None, config=None, inspect_only=False, cache_observer=None, audio_plan=None, alternate_cache=None, analysis_rows=()) -> str | None:
     """Own the whole batch, including audio preparation and atomic publication."""
     from src.core.process_lock import exclusive_file_lock
 
@@ -1256,7 +1199,8 @@ def _run_batch_render(input_files, filter_complex, output_path, encoder, fps, ou
                 date, cam_index, batch_idx=batch_idx, pure_static_files=pure_static_files,
                 expected_duration=expected_duration, input_args=input_args,
                 fingerprint_salt=fingerprint_salt, prepare_input=prepare_input, config=config,
-                inspect_only=inspect_only, cache_observer=cache_observer, audio_plan=audio_plan, alternate_cache=alternate_cache)
+                inspect_only=inspect_only, cache_observer=cache_observer, audio_plan=audio_plan,
+                alternate_cache=alternate_cache, source_stack=stack, analysis_rows=analysis_rows)
         except MediaTerminationUnconfirmed as error:
             retain = True
             if not inspect_only:
@@ -1271,7 +1215,7 @@ def _run_batch_render(input_files, filter_complex, output_path, encoder, fps, ou
                 script.unlink(missing_ok=True)
 
 
-def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, fps, out_cfg, audio_cfg, date, cam_index, batch_idx=0, pure_static_files=None, expected_duration=None, input_args=None, fingerprint_salt="", prepare_input=None, config=None, inspect_only=False, cache_observer=None, audio_plan=None, alternate_cache=None) -> str | None:
+def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, fps, out_cfg, audio_cfg, date, cam_index, batch_idx=0, pure_static_files=None, expected_duration=None, input_args=None, fingerprint_salt="", prepare_input=None, config=None, inspect_only=False, cache_observer=None, audio_plan=None, alternate_cache=None, source_stack=None, analysis_rows=()) -> str | None:
     output_path = Path(output_path)
     tmp_output_path = output_path.with_name(f"{output_path.stem}.tmp.mp4")
     key = str(tmp_output_path)
@@ -1291,10 +1235,15 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
             cfg = {}
     render_cfg = cfg.get("render", {})
     from src.hardware.render_cache import render_fingerprint, reusable, valid_video, save_manifest
-    fingerprint = render_fingerprint(
-        input_files, filter_complex + fingerprint_salt + ("|grouped-audio-v1" if audio_plan else ""),
-        encoder, fps, out_cfg, audio_cfg, cfg,
-    )
+    graph_identity = filter_complex + fingerprint_salt + ("|grouped-audio-v1" if audio_plan else "")
+
+    def current_fingerprint():
+        from src.core.identity import verify_analysis_inputs
+        identity = render_fingerprint(input_files, graph_identity, encoder, fps, out_cfg, audio_cfg, cfg)
+        verify_analysis_inputs(analysis_rows, cfg)
+        return identity
+
+    fingerprint = current_fingerprint()
     expected_frames = round(expected_duration * fps) if expected_duration is not None else None
     cache_hit = reusable(output_path, fingerprint, expected_duration, require_audio=True, expected_frames=expected_frames)
     if cache_observer is not None:
@@ -1324,6 +1273,14 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
             logger.exception("batch-render cam%d batch%d input preparation failed", cam_index, batch_idx)
             return None
 
+    read_paths = {}
+    if input_args is None:
+        for source in input_files:
+            staged = get_staged_source(source, pin=True) if source_stack is not None else None
+            if staged is not None:
+                source_stack.callback(release_staged_source, staged)
+            read_paths[source] = str(staged or source)
+
     audio_prepare_s = 0.0
     audio_prepare_fallback = False
     grouped_audio = False
@@ -1331,10 +1288,8 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
     if audio_plan is not None and encoder in ("nv", "cpu_nvenc") and input_args is None and len(input_files) == 1 and int(audio_cfg.get("channels", 1)) == 1:
         started = time.monotonic()
         try:
-            staged = get_staged_source(input_files[0])
-            audio_source = str(staged) if staged is not None else input_files[0]
             grouped_audio = _prepare_grouped_audio(
-                audio_source, audio_plan, pcm_path,
+                read_paths[input_files[0]], audio_plan, pcm_path,
                 output_path.with_name(output_path.stem + ".audio.filter.txt"))
         except (MediaTerminationUnconfirmed, RenderInterrupted):
             raise
@@ -1364,9 +1319,7 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
                 cpu_nvenc_threads = int(render_cfg.get("cpu_nvenc_decode_threads", 6))
                 if cpu_nvenc_threads > 0:
                     hwaccel_args += ["-threads", str(cpu_nvenc_threads)]
-            staged = get_staged_source(fp)
-            input_fp = str(staged) if staged is not None else str(fp)
-            hwaccel_args += ["-i", input_fp]
+            hwaccel_args += ["-i", read_paths[fp]]
 
     if grouped_audio:
         hwaccel_args += ["-f", "f32le", "-ar", str(audio_plan.sample_rate), "-ac", "1", "-i", str(pcm_path)]
@@ -1383,8 +1336,9 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
         cmd += ["-init_hw_device", "qsv=qsv"]
     cmd += hwaccel_args
 
-    fc_script = TEMP_DIR / f"_fc_batch{batch_idx}_{date}_cam{cam_index}.txt"
-    fc_script.parent.mkdir(parents=True, exist_ok=True)
+    runtime_dir = TEMP_DIR / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    fc_script = runtime_dir / f"_fc_batch{batch_idx}_{date}_cam{cam_index}.txt"
     fc_script.write_text(filter_complex, encoding="utf-8")
     if encoder == "nv":
         cmd += ["-filter_hw_device", "gpu"]
@@ -1422,7 +1376,7 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
     else:
         from src.hardware.scheduler import get_nvenc_semaphore
         io_sem = VideoLease(get_nvenc_semaphore(), 1 if input_args is not None else len(input_files) + int(grouped_audio))
-    err_log = TEMP_DIR / f"_stderr_batch{batch_idx}_{date}_cam{cam_index}.log"
+    err_log = runtime_dir / f"_stderr_batch{batch_idx}_{date}_cam{cam_index}.log"
 
     # AGENTS.md 铁律：acquire 必须带 timeout 并重试，禁止无限阻塞
     # 渲染是产出关键路径，预算放宽至 30s×10：等待解码租约释放远优于批次 abort
@@ -1581,6 +1535,14 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
             val_diag = {}
             if valid_video(tmp_output_path, expected_duration, require_audio=True, diagnostics=val_diag, expected_frames=expected_frames):
                 # 原子重命名为正式批次成片，保证断点续传绝不复用半成品
+                try:
+                    publish_fingerprint = current_fingerprint()
+                except Exception:
+                    tmp_output_path.unlink(missing_ok=True)
+                    raise
+                if publish_fingerprint != fingerprint:
+                    tmp_output_path.unlink(missing_ok=True)
+                    raise RuntimeError(f"Input identity changed during batch {batch_idx}; render discarded")
                 tmp_output_path.replace(output_path)
                 save_manifest(output_path, fingerprint, duration=val_diag.get("duration", expected_duration))
                 if run := current_run.get():
@@ -1816,6 +1778,15 @@ class StreamingAudioConcatEncoder:
             self._ready[int(batch_idx)] = Path(batch_path)
             self._cond.notify_all()
 
+    def blocked_batch(self) -> int | None:
+        """Identify the missing chronological batch after at least four later acceptances."""
+        with self._cond:
+            if self._closed or self._aborted or self._failed_reason or len(self._ready) < 4:
+                return None
+            if self._next_idx in self._ready or self._next_idx in self._skipped:
+                return None
+            return self._next_idx
+
     def mark_skipped(self, batch_idx: int) -> None:
         with self._cond:
             if self._aborted or self._closed:
@@ -1985,6 +1956,8 @@ class StreamingAudioConcatEncoder:
                 if item is not None:
                     self._feed_batch(item[0], item[1])
         except BaseException as exc:
+            if isinstance(exc, MediaTerminationUnconfirmed):
+                self._cleanup_error = exc
             self._failed_reason = f"{type(exc).__name__}: {exc}"
             logger.warning("Streaming audio pre-encoder degraded to fallback concat: %s", self._failed_reason)
         finally:
@@ -2000,13 +1973,16 @@ class StreamingAudioConcatEncoder:
             self._closed = True
             self._cond.notify_all()
         self._cancel_event.set()
+        if self._enc_key is not None:
+            FFmpegProcessRegistry.terminate(self._enc_key)
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=15.0)
-        if self._enc_proc is not None:
-            self._close_encoder(graceful=False)
-        self.output_path.unlink(missing_ok=True)
+            if self._worker_thread.is_alive():
+                FFmpegProcessRegistry.defer_worker(self._worker_thread)
+                raise MediaTerminationUnconfirmed("Streaming audio pre-encoder worker termination unconfirmed")
         if self._cleanup_error is not None:
             raise self._cleanup_error
+        self.output_path.unlink(missing_ok=True)
 
     def finish(
         self,
@@ -2039,7 +2015,6 @@ class StreamingAudioConcatEncoder:
                 self.abort()
                 return None
         if self._cleanup_error is not None:
-            self.output_path.unlink(missing_ok=True)
             raise self._cleanup_error
         if self._aborted or self._failed_reason is not None:
             self.output_path.unlink(missing_ok=True)

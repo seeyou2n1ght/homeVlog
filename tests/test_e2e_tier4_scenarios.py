@@ -24,8 +24,7 @@ from tests.helpers_e2e import (
 )
 
 
-def test_tier4_scenario_01_24h_surveillance_simulation(tmp_path, mock_config, monkeypatch):
-    """T4-01: 24-Hour Surveillance Day Simulation: Night static, daytime motion & audio, and dusk transition."""
+def _configure_three_source_day(tmp_path, mock_config, monkeypatch):
     cam_root = tmp_path / "mock_cam"
     specs = {
         0: [
@@ -54,6 +53,11 @@ def test_tier4_scenario_01_24h_surveillance_simulation(tmp_path, mock_config, mo
     settings_file = tmp_path / "settings_t4_01.yaml"
     settings_file.write_text(yaml.safe_dump(settings), encoding="utf-8")
     monkeypatch.setattr("sys.argv", ["main.py", "--no-tui", "--config", str(settings_file)])
+
+
+def test_tier4_scenario_01_24h_surveillance_simulation(tmp_path, mock_config, monkeypatch):
+    """Night static, daytime motion and dusk transition in one delivered day."""
+    _configure_three_source_day(tmp_path, mock_config, monkeypatch)
     main.main()
 
     db = VlogDatabase()
@@ -69,6 +73,62 @@ def test_tier4_scenario_01_24h_surveillance_simulation(tmp_path, mock_config, mo
     finally:
         db.close()
     assert_resource_hygiene()
+
+
+@pytest.mark.parametrize("fault", ["source_replaced", "delivery_replaced", "batch_read"])
+def test_batch_rejects_stale_analysis_and_preserves_failure_context(tmp_path, mock_config, monkeypatch, fault):
+    import sqlite3
+    from src import pipeline
+    from tests.helpers_e2e import create_synthetic_clip
+
+    mock_config["render"]["batch_max_files"] = 1
+    _configure_three_source_day(tmp_path, mock_config, monkeypatch)
+    source = next((tmp_path / "mock_cam").rglob("*000000_*.mp4"))
+    if fault == "source_replaced":
+        render = pipeline.build_batch_render
+        replacement = create_synthetic_clip(tmp_path / "new.mp4", scene="motion", duration_s=2)
+
+        def render_after_replacement(segments, *args, **kwargs):
+            if replacement.exists() and Path(segments[0].filepath) == source:
+                replacement.replace(source)
+            return render(segments, *args, **kwargs)
+
+        monkeypatch.setattr(pipeline, "build_batch_render", render_after_replacement)
+    elif fault == "delivery_replaced":
+        from contextlib import contextmanager
+        promote = pipeline.promote_vlog_assets
+
+        @contextmanager
+        def promote_after_replacement(*args, **kwargs):
+            with promote(*args, **kwargs):
+                create_synthetic_clip(tmp_path / "late.mp4", scene="motion", duration_s=2).replace(source)
+                yield
+
+        monkeypatch.setattr(pipeline, "promote_vlog_assets", promote_after_replacement)
+    else:
+        read = VlogDatabase.get_all_file_tasks_for_date
+
+        def read_batch(db, *args, **kwargs):
+            if pipeline.current_batch.get() and str(source) in (kwargs.get("filepaths") or []):
+                raise sqlite3.OperationalError("controlled batch read failure")
+            return read(db, *args, **kwargs)
+
+        monkeypatch.setattr(VlogDatabase, "get_all_file_tasks_for_date", read_batch)
+
+    with pytest.raises(SystemExit):
+        main.main()
+    db = VlogDatabase()
+    try:
+        status, reason = db.conn.execute("SELECT status, error_msg FROM render_tasks").fetchone()
+        assert status == "FAILED"
+        assert not list(core_config.OUTPUT_DIR.glob("DailyVlog_*.mp4"))
+        if fault != "batch_read":
+            assert "Analyzed input changed" in reason
+            assert db.get_file_task(str(source))["prescreen_status"] == "PENDING"
+        else:
+            assert "OperationalError: controlled batch read failure" in reason
+    finally:
+        db.close()
 
 
 def test_tier4_scenario_02_multicamera_interleaved_ingestion(tmp_path, mock_config, monkeypatch):

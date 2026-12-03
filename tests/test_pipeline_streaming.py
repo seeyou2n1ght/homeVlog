@@ -243,13 +243,61 @@ def test_analysis_result_survives_queue_metrics(tmp_path, with_labels):
 
 
 
+def test_analysis_reports_leased_device_after_worker_default_is_restored(tmp_path):
+    from contextlib import closing, nullcontext
+    from src.stages.detector import MotionDetector
+    from src.hardware.monitor import PerfCollector
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"input")
+    with closing(VlogDatabase(tmp_path / "analysis.db")) as db:
+        db.add_file_task(str(source), 0, "20260901", "20260901000000", "20260901000010", 10)
+        orch = StreamingOrchestrator(db, "20260901", 0, {}, render_enabled=False, dashboard_enabled=False)
+        detector = MotionDetector({}, decode_gpu="cuda")
+        detector.device_lease = lambda: nullcontext("qsv")
+
+        def decode(*args, **kwargs):
+            with detector._acquire_device_lease() as device:
+                assert device == detector.decode_gpu == "qsv"
+            return [{"time": i, "state": "DYNAMIC", "energy": 8} for i in range(11)], {}
+
+        perf = PerfCollector()
+        with patch.object(detector, "analyze", decode):
+            orch._execute_analysis_task({"file_duration": 10}, str(source), 0, detector, None,
+                                        "cuda", perf, time.monotonic())
+        assert detector.decode_gpu == "cuda"
+        assert perf._records[-1]["gpu"] == "qsv"
+
+
+def test_deferred_analysis_rejects_replaced_source(tmp_path):
+    from types import SimpleNamespace
+    from contextlib import closing
+    from src.hardware.monitor import PerfCollector
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"first generation")
+    with closing(VlogDatabase(tmp_path / "analysis.db")) as db:
+        db.add_file_task(str(source), 0, "20260901", "20260901000000", "20260901000010", 10)
+        orch = StreamingOrchestrator(db, "20260901", 0, {}, render_enabled=False, dashboard_enabled=False)
+        labels = [{"time": float(t), "state": "DYNAMIC", "energy": 8} for t in range(11)]
+        detector = SimpleNamespace(analyze=lambda *a, **k: (labels, {}), decode_gpu="cpu", last_perf={}, fps=1)
+        finish = orch._execute_analysis_task({"file_duration": 10}, str(source), 0, detector, None,
+                                             "cpu", PerfCollector(), time.monotonic(), defer_post=True)
+        source.write_bytes(b"second generation")
+        with pytest.raises(RuntimeError, match="changed during processing"):
+            finish()
+        assert db.get_file_task(str(source))["analysis_status"] == "PENDING"
+        assert not db.get_segments_for_file(str(source))
+
+
 def test_cancelled_analysis_keeps_task_pending(tmp_path):
     from types import SimpleNamespace
     from src.hardware.monitor import PerfCollector
 
     db = VlogDatabase(tmp_path / "cancelled_analysis.db")
     try:
-        db.add_file_task("clip.mp4", 0, "20260901", "20260901000000", "20260901000010", 10)
+        source = tmp_path / "clip.mp4"
+        source.write_bytes(b"controlled source")
+        db.add_file_task(str(source), 0, "20260901", "20260901000000", "20260901000010", 10)
         orch = StreamingOrchestrator(db, "20260901", 0, {}, render_enabled=False, dashboard_enabled=False)
 
         def cancelled_decode(*args, **kwargs):
@@ -257,10 +305,10 @@ def test_cancelled_analysis_keeps_task_pending(tmp_path):
             return [], {}
 
         detector = SimpleNamespace(analyze=cancelled_decode, decode_gpu="cpu", last_perf={}, fps=1)
-        orch._execute_analysis_task({"file_duration": 10}, "clip.mp4", 0,
+        orch._execute_analysis_task({"file_duration": 10}, str(source), 0,
                                     detector, None, "cpu", PerfCollector(), time.monotonic())
-        assert db.get_file_task("clip.mp4")["analysis_status"] == "PENDING"
-        assert db.get_file_task("clip.mp4")["retry_count"] == 0
+        assert db.get_file_task(str(source))["analysis_status"] == "PENDING"
+        assert db.get_file_task(str(source))["retry_count"] == 0
         assert orch.render_batch_queue.empty()
     finally:
         db.close()
@@ -288,15 +336,30 @@ def test_cancelled_prescreen_keeps_task_pending(tmp_path):
         db.close()
 
 
-def test_analysis_queue_prioritizes_short_files_when_enabled():
-    q = AnalysisQueue()
-    q.cost_priority = True
-    q.put({"filepath": "long.mp4", "file_duration": 3600.0, "file_start_time": "20260901010000"})
-    q.put({"filepath": "short.mp4", "file_duration": 300.0, "file_start_time": "20260901000000"})
-    assert q.get()["filepath"] == "short.mp4"
-    q.task_done()
-    assert q.get()["filepath"] == "long.mp4"
-    q.task_done()
+@pytest.mark.parametrize("enabled,io_limit,first", [
+    (False, 4, "long"), (True, 4, "short"), (True, 8, "long"),
+])
+def test_analysis_priority_respects_setting_and_effective_batch_size(enabled, io_limit, first):
+    cfg = {"hardware": {"max_io_concurrency": io_limit}, "pipeline": {"cost_priority": enabled},
+           "render": {"batch_max_files": 4, "max_concurrency": 2},
+           "detection": {"prescreen_parallel": 1, "analysis_max_workers": 1}}
+    orch = StreamingOrchestrator(None, "20260901", 0, cfg, dashboard_enabled=False)
+    for name, duration, start in [("long", 600, "20260901000000"), ("short", 60, "20260901001000")]:
+        orch.analysis_queue.put({"filepath": name, "file_duration": duration, "file_start_time": start})
+    assert orch.analysis_queue.get_nowait()["filepath"] == first
+
+
+@pytest.mark.parametrize("completed,reason", [
+    ({"early": 0}, "sources differ"), ({"early": 2, "late": 0}, "order differs"),
+])
+def test_delivery_refuses_inconsistent_completed_batches(completed, reason):
+    from src.stages.companion import bind_delivery_mapping
+    from src.stages.timeline import TimelineSegment
+
+    segments = [TimelineSegment(name, i, 0, 1, "DYNAMIC", 1) for i, name in enumerate(("early", "late"))]
+    mapping = bind_delivery_mapping("candidate.mp4", segments, {}, completed)
+    assert mapping["status"] == "UNAVAILABLE"
+    assert reason in mapping["reason"]
 
 
 def test_companions_use_normalized_timeline_without_database_writes(tmp_path):
@@ -335,6 +398,87 @@ def test_companions_use_normalized_timeline_without_database_writes(tmp_path):
         assert db.get_all_file_tasks_for_date("20260901", 0) == before
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("active, expected_reads", [
+    (False, ["a"]), (True, ["a", "b", "c"]),
+])
+def test_resume_rechecks_only_changed_predecessor_decisions(tmp_path, monkeypatch, active, expected_reads):
+    import json
+    from src.core.identity import processing_fingerprint
+
+    config = {"pipeline": {"render_gpu_policy": "cpu_only"},
+              "detection": {"prescreen_parallel": 2, "analysis_max_workers": 1},
+              "yolo": {"enabled": False}}
+    db = VlogDatabase(db_path=tmp_path / "day.db")
+    sources = [tmp_path / f"{name}.mp4" for name in "abcd"]
+    reads = []
+
+    def prescreen(filepath, *args, is_prior_active, prior_active_resolver, **kwargs):
+        prior = prior_active_resolver() if prior_active_resolver else is_prior_active
+        name = Path(filepath).stem
+        reads.append(name)
+        suspicious = (name == "a" and active) or (name == "b" and prior)
+        return {"status": "SUSPICIOUS" if suspicious else "STATIC", "result_json": "{}"}
+
+    def analyze(task, filepath, *args, **kwargs):
+        db.set_analysis_result(filepath, "ANALYZED", [], fingerprint=task["processing_fingerprint"])
+
+    try:
+        for i, path in enumerate(sources):
+            path.write_bytes(b"first edition")
+            db.add_file_task(str(path), 0, "20260901", f"202609010000{i}0", f"202609010000{i}8", 8)
+            db.set_prescreen_result(str(path), "STATIC", json.dumps({"prior_active": False}),
+                                    fingerprint=processing_fingerprint(path, config))
+        sources[0].write_bytes(b"replacement edition")
+        assert db.invalidate_stale_results("20260901", 0, config) == 1
+        instance = StreamingOrchestrator(db, "20260901", 0, config, render_enabled=False, dashboard_enabled=False)
+        monkeypatch.setattr("src.pipeline.prescreen_file", prescreen)
+        monkeypatch.setattr(instance, "_execute_analysis_task", analyze)
+        instance.run()
+        assert sorted(reads) == expected_reads
+        assert not instance.errors
+        statuses = [row["prescreen_status"] for row in db.get_all_file_tasks_for_date("20260901", 0)]
+        assert statuses == (["SUSPICIOUS"] * 2 + ["STATIC"] * 2 if active else ["STATIC"] * 4)
+        assert db.invalidate_stale_results("20260901", 0, config) == 0
+    finally:
+        db.close()
+
+
+def test_deferred_worker_keeps_kernel_workspace_lock_after_day_returns(tmp_path):
+    import subprocess
+    import sys
+    from src.core.process_lock import day_task_lease, workspace_lease
+    from src.hardware.ffmpeg import FFmpegProcessRegistry as registry, MediaTerminationUnconfirmed
+
+    release = threading.Event()
+    worker = threading.Thread(target=release.wait)
+    workspace = tmp_path / "temp"
+    claim = [sys.executable, "-c",
+             "from src.core.process_lock import workspace_lease\nimport sys\n"
+             "try:\n with workspace_lease(sys.argv[1]): pass\n"
+             "except RuntimeError: sys.exit(2)", str(workspace)]
+    worker.start()
+    try:
+        with day_task_lease(tmp_path / "day.db", workspace, tmp_path / "out.mp4", "20260901", 0):
+            registry.defer_worker(worker)
+        with pytest.raises(MediaTerminationUnconfirmed):
+            registry.require_cleanups()
+        assert subprocess.run(claim, timeout=10).returncode == 2
+    finally:
+        release.set()
+        worker.join(5)
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            with workspace_lease(workspace):
+                break
+        except RuntimeError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+    registry.require_cleanups()
+    assert subprocess.run(claim, timeout=10).returncode == 0
 
 
 class TestStreamingOrchestratorLifecycle:
@@ -908,7 +1052,7 @@ class TestProcessDateCamPipeline:
         thread = threading.Thread(target=orch._render_manager, daemon=True)
         expected_error = (
             "render batch 0 returned no output" if failure == "no_output"
-            else "render batch 0 failed on qsv"
+            else "render batch 0 failed on qsv: RuntimeError: controlled QSV failure"
         )
 
         try:
@@ -1311,6 +1455,8 @@ def test_cleanup_sweeps_stale_batch_locks_while_preserving_complete_batches(tmp_
 def test_delivery_commits_before_cleanup_and_preserves_previous_assets(delivery_workspace, monkeypatch, count, cleanup, failure):
     w = delivery_workspace
     pipeline = w.pipeline
+    with w.db.conn:
+        w.db.conn.execute("INSERT INTO pending_reanalysis(date, cam_index) VALUES (?, ?)", ("20260901", 0))
     w.orch.run.return_value = w.batches[:count]
     w.config["render"]["cleanup_batches_on_success"] = cleanup
     unrelated = w.output.parent / "unrelated_batch.mp4"
@@ -1349,6 +1495,7 @@ def test_delivery_commits_before_cleanup_and_preserves_previous_assets(delivery_
             pipeline.process_date_cam(w.db, "20260901", 0, dashboard_enabled=False)
     else:
         assert pipeline.process_date_cam(w.db, "20260901", 0, dashboard_enabled=False) is (failure == "none")
+    assert bool(w.db.conn.execute("SELECT 1 FROM pending_reanalysis").fetchone()) == (failure != "none")
     if failure != "none":
         assert {path: path.read_bytes() for path in w.original} == w.original
         assert not w.db.is_render_completed("20260901", 0)
@@ -1632,6 +1779,7 @@ def test_real_software_delivery_commits_media_subtitles_and_manifest(tmp_path, m
         orch = MagicMock()
         orch.errors = []
         orch.run.return_value = batches
+        orch.rendered_batch_by_file = {str(batch): index for index, batch in enumerate(batches)}
         monkeypatch.setattr(pipeline, "load_config", lambda: cfg)
         monkeypatch.setattr("src.stages.timeline.load_config", lambda: cfg)
         monkeypatch.setattr(pipeline, "StreamingOrchestrator", MagicMock(return_value=orch))

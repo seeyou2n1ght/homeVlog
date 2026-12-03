@@ -423,7 +423,7 @@ def test_cli_reports_actual_run_outcome(tmp_path, monkeypatch, capsys, success):
     db = VlogDatabase(tmp_path / "cli.db")
     db.add_file_task("clip.mp4", 0, "20260320", "20260320000000", "20260320000100", 60)
     monkeypatch.setattr("sys.argv", ["main.py", "--date", "20260320", "--no-tui"])
-    monkeypatch.setattr(cli, "VlogDatabase", lambda: db)
+    monkeypatch.setattr(cli, "VlogDatabase", lambda **kwargs: db)
     monkeypatch.setattr(cli, "scan_directory", lambda *a, **k: None)
     monkeypatch.setattr(cli, "process_date_cam", lambda *a, **k: success)
     monkeypatch.setattr(cli, "cleanup_resources", lambda: None)
@@ -450,7 +450,7 @@ def test_cli_disk_stop_is_not_success(tmp_path, monkeypatch, capsys, selected):
     db = VlogDatabase(tmp_path / "disk_cli.db")
     db.add_file_task("clip.mp4", 0, "20260320", "20260320000000", "20260320000100", 60)
     monkeypatch.setattr("sys.argv", ["main.py", "--no-tui"] + (["--date", "20260320"] if selected else []))
-    monkeypatch.setattr(cli, "VlogDatabase", lambda: db)
+    monkeypatch.setattr(cli, "VlogDatabase", lambda **kwargs: db)
     monkeypatch.setattr(cli, "scan_directory", lambda *a, **k: None)
     processor = MagicMock()
     monkeypatch.setattr(cli, "process_date_cam", processor)
@@ -497,11 +497,13 @@ def cli_workspace(tmp_path, monkeypatch):
     processor = MagicMock(return_value=True)
     cleanup = MagicMock()
     monitor = MagicMock()
-    monkeypatch.setattr(cli, "VlogDatabase", lambda: db)
+    monkeypatch.setattr(cli, "VlogDatabase", lambda **kwargs: db)
     monkeypatch.setattr(db, "close", lambda: None)
     monkeypatch.setattr(cli, "load_config", lambda *a, **k: {})
     monkeypatch.setattr(cli, "scan_directory", lambda *a, **k: None)
-    monkeypatch.setattr(cli, "process_date_cam", processor)
+    def run_owned(db, date, cam, skip_render, dashboard_enabled, force_render, config, **kwargs):
+        return processor(db, date, cam, skip_render=skip_render, force_render=force_render, **kwargs)
+    monkeypatch.setattr("src.pipeline._process_date_cam_owned", run_owned)
     monkeypatch.setattr(cli, "cleanup_resources", lambda: None)
     monkeypatch.setattr(cli, "cleanup_temp_artifacts", cleanup)
     monkeypatch.setattr(cli, "check_disk_space", lambda *_a: True)
@@ -549,8 +551,9 @@ def test_cli_reanalysis_cannot_reset_an_owned_day(cli_workspace,external_day_own
     external_day_owner(w.db.db_path,renderer.TEMP_DIR,tmp_path/'out.mp4','20260901',1)
     before=list(w.db.conn.iterdump())
     monkeypatch.setattr('sys.argv',['main.py','--date','20260901','--cam','1','--reanalyze','--no-tui'])
-    with pytest.raises(RuntimeError,match='already owned'):
+    with pytest.raises(SystemExit) as stopped:
         w.cli.main()
+    assert stopped.value.code == 1
     assert before==list(w.db.conn.iterdump())
     w.processor.assert_not_called()
 
@@ -560,11 +563,12 @@ def test_cli_reanalysis_requires_force_for_completed_groups(cli_workspace, monke
     w = cli_workspace
     w.db.set_render_status("20260901", 1, "COMPLETED")
     before = list(w.db.conn.iterdump())
-    monkeypatch.setattr("sys.argv", ["main.py", "--cam", "1", "--reanalyze", "--no-tui"] + (["--force-render"] if force else []))
+    monkeypatch.setattr("sys.argv", ["main.py", "--cam", "1", "--reanalyze", "--clean-temp", "--no-tui"] + (["--force-render"] if force else []))
     if force:
         w.cli.main()
         assert w.processor.call_count == 2
         assert all(call.kwargs["force_render"] for call in w.processor.call_args_list)
+        w.cleanup.assert_called_once_with(clean_batches=True)
         assert w.db.conn.execute("SELECT COUNT(*) FROM human_reviews").fetchone()[0] == 4
     else:
         with pytest.raises(SystemExit) as caught:
@@ -572,6 +576,7 @@ def test_cli_reanalysis_requires_force_for_completed_groups(cli_workspace, monke
         assert caught.value.code == 2
         assert list(w.db.conn.iterdump()) == before
         w.processor.assert_not_called()
+        w.cleanup.assert_not_called()
 
 
 @pytest.mark.parametrize("flags", [["--stage", "prescreen"], ["--stage", "render"], ["--yes"], ["-y"]])
@@ -723,3 +728,398 @@ def test_live_refresh_failure_continues_with_plain_heartbeat(capsys):
     dash.update_view(force=True)
     assert dash.live is None and dash.tracker is not None
     assert "流水处理" in capsys.readouterr().out
+
+
+def test_cli_date_flags_mutually_exclusive_and_camera_alias_resolution(tmp_path):
+    """Date selectors are mutually exclusive; --cam resolves index, alias, and MAC suffix."""
+    from src.ui import build_arg_parser, resolve_cli_camera
+    from src.core.database import VlogDatabase
+
+    parser = build_arg_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--date", "20260901", "--days", "3"])
+    assert exc_info.value.code == 2
+
+    db = VlogDatabase(tmp_path / "cam_alias.db")
+    try:
+        with db._lock:
+            idx0 = db._camera_index("B888805AA3CD:channel0", 0)
+            idx1 = db._camera_index("AA1122334455:channel0", 1)
+            db.conn.commit()
+        cfg = {
+            "cameras": {
+                "B888805AA3CD": {"alias": "baby_room", "profile": "nursery"},
+                "AA1122334455": {"alias": "living_room", "profile": "living"},
+            }
+        }
+        assert resolve_cli_camera("0", db=db, config=cfg) == 0
+        assert resolve_cli_camera("baby_room", db=db, config=cfg) == idx0
+        assert resolve_cli_camera("living_room", db=db, config=cfg) == idx1
+        assert resolve_cli_camera("A3CD", db=db, config=cfg) == idx0
+        with pytest.raises(ValueError):
+            resolve_cli_camera("nonexistent_cam", db=db, config=cfg)
+    finally:
+        db.close()
+
+
+def test_status_report_filtering_folding_json_and_offline_delivery_facts(tmp_path, capsys, monkeypatch):
+    """--status folds old completed days by default, honors filters, persists offline sizes, and supports --json."""
+    from src.core.database import VlogDatabase
+    from src.ui import build_status_report, print_status_table, console
+
+    monkeypatch.setattr(console, "width", 200)
+    db = VlogDatabase(tmp_path / "status_fold.db")
+    try:
+        # Insert 18 completed days + 1 old failed day
+        for day in range(1, 19):
+            d = f"202609{day:02d}"
+            db.add_file_task(f"clip_{d}.mp4", 0, d, d + "000000", d + "001000", 600.0)
+            db.set_prescreen_result(f"clip_{d}.mp4", "STATIC")
+            db.set_render_status(
+                d, 0, "COMPLETED",
+                output_file=str(tmp_path / f"moved_{d}.mp4"),  # moved off disk
+                output_size_bytes=104_857_600,
+                vlog_duration_s=120.0,
+                source_duration_s=600.0,
+            )
+        db.add_file_task("clip_old_fail.mp4", 0, "20260801", "20260801000000", "20260801001000", 600.0)
+        db.set_render_status("20260801", 0, "FAILED", error_msg="nvenc error")
+
+        probed = []
+        original_stat = Path.stat
+        def counted_stat(path, *args, **kwargs):
+            if path.name.startswith("moved_"):
+                probed.append(path.name)
+            return original_stat(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "stat", counted_stat)
+        compact = build_status_report(db, recent_days=14)
+        assert len(probed) == len(set(probed)) == 14
+        assert compact["summary"]["total_groups"] == 19
+        assert compact["summary"]["completed"] == 18
+        assert compact["summary"]["failed"] == 1
+        assert compact["summary"]["archived_offline"] == 14
+        assert compact["summary"]["archive_unchecked"] == 4
+        assert compact["hidden_completed_count"] == 4
+        visible_dates = [g["date"] for g in compact["groups"]]
+        assert "20260801" in visible_dates  # FAILED row always visible
+        assert "20260901" not in visible_dates  # older completed day folded
+        assert "20260918" in visible_dates
+
+        full = build_status_report(db, show_all=True)
+        assert full["summary"]["archived_offline"] == 18
+        assert full["summary"]["archive_unchecked"] == 0
+        assert full["hidden_completed_count"] == 0
+        assert len(full["groups"]) == 19
+
+        probed.clear()
+        only_fail = build_status_report(db, only_failed=True)
+        assert not probed
+        assert [g["date"] for g in only_fail["groups"]] == ["20260801"]
+
+        # Text view shows offline archived size + fold notice
+        print_status_table(db, recent_days=14)
+        text_out = capsys.readouterr().out
+        assert "已归档" in text_out and "100.0 MB" in text_out
+        assert "已折叠 4 条" in text_out
+
+        # JSON view emits clean parseable JSON
+        print_status_table(db, dates=["20260918"], as_json=True)
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["summary"]["total_groups"] == 1
+        assert payload["groups"][0]["output_size_bytes"] == 104_857_600
+        assert payload["groups"][0]["vlog_duration_s"] == 120.0
+    finally:
+        db.close()
+
+
+def test_cli_dry_run_is_strictly_read_only_and_classifies_actions(cli_workspace, monkeypatch, capsys):
+    """--dry-run never calls scan_directory, never mutates DB, and emits actionable JSON/table."""
+    from unittest.mock import MagicMock
+
+    w = cli_workspace
+    scan_spy = MagicMock(side_effect=AssertionError("dry-run must not scan or mutate DB"))
+    monkeypatch.setattr(w.cli, "scan_directory", scan_spy)
+    w.db.set_render_status("20260901", 0, "COMPLETED")
+    w.db.set_render_status("20260902", 0, "FAILED", error_msg="boom")
+    before = list(w.db.conn.iterdump())
+
+    monkeypatch.setattr("sys.argv", ["main.py", "--dry-run", "--cam", "0", "--json"])
+    w.cli.main()
+    raw = capsys.readouterr().out
+    payload = json.loads(raw)
+
+    assert list(w.db.conn.iterdump()) == before
+    scan_spy.assert_not_called()
+    assert payload["read_only"] is True
+    actions = {g["date"]: g["action"] for g in payload["groups"]}
+    assert actions == {"20260901": "SKIP_COMPLETED", "20260902": "RETRY_FAILED"}
+
+
+def test_cli_exclude_migrate_failed_clean_temp_and_doctor_json(cli_workspace, monkeypatch, capsys, tmp_path):
+    """Verify --exclude, --migrate-root, --failed, standalone --clean-temp, and --doctor --json."""
+    from unittest.mock import MagicMock
+
+    w = cli_workspace
+    # 1. --exclude marks file SKIPPED_EXCLUDED
+    monkeypatch.setattr("sys.argv", ["main.py", "--exclude", "cam0_20260901.mp4", "--exclude-reason", "CORRUPT_HEADER", "--json"])
+    w.cli.main()
+    excl = json.loads(capsys.readouterr().out)
+    assert excl["excluded"] is True and excl["reason"] == "CORRUPT_HEADER"
+    task = w.db.get_file_task("cam0_20260901.mp4")
+    assert task["prescreen_status"] == "SKIPPED_EXCLUDED"
+
+    # 2. --failed only executes failed groups
+    w.db.set_render_status("20260901", 1, "COMPLETED")
+    w.db.set_render_status("20260902", 1, "FAILED", error_msg="retry me")
+    monkeypatch.setattr("sys.argv", ["main.py", "--cam", "1", "--failed", "--no-tui"])
+    w.cli.main()
+    assert [(c.args[1], c.args[2]) for c in w.processor.call_args_list] == [("20260902", 1)]
+
+    # 3. Standalone --clean-temp --no-tui exits without running pipeline
+    run_pipe_spy = MagicMock(side_effect=AssertionError("standalone --clean-temp must not run pipeline"))
+    monkeypatch.setattr(w.cli, "run_pipeline", run_pipe_spy)
+    monkeypatch.setattr("sys.argv", ["main.py", "--clean-temp", "--no-tui"])
+    w.cli.main()
+    w.cleanup.assert_called_with(clean_batches=True)
+    run_pipe_spy.assert_not_called()
+    capsys.readouterr()
+
+    # 4. --migrate-root rewrites stored path prefixes via CLI
+    w.db.add_file_task(r"Z:\OldRoot\cam0\01_20260903000000_20260903000100.mp4", 0, "20260903", "20260903000000", "20260903000100", 60)
+    monkeypatch.setattr("sys.argv", ["main.py", "--migrate-root", r"Z:\OldRoot", r"Y:\NewRoot", "--json"])
+    w.cli.main()
+    mig_payload = json.loads(capsys.readouterr().out)
+    assert mig_payload["file_tasks_updated"] == 1
+    assert w.db.get_file_task(r"Y:\NewRoot\cam0\01_20260903000000_20260903000100.mp4") is not None
+
+    # 5. --doctor --json outputs valid JSON
+    import src.ui.doctor as doctor_mod
+    monkeypatch.setattr(doctor_mod, "run_system_doctor", lambda: {
+        "python": {"passed": True, "version": "3.12", "packages": {}},
+        "ffmpeg": {"passed": True, "version": "test", "nvenc": True, "qsv": True},
+        "gpu": {"cuda_available": True, "devices": [{"name": "RTX 4060", "vram_gb": 8.0}]},
+        "storage": {"inputs": [], "output_free_gb": 200, "output_min_gb": 20, "disk_ok": True},
+        "model": {"exists": True, "model_path": "yolo.pt", "size_mb": 6.0},
+    })
+    monkeypatch.setattr("sys.argv", ["main.py", "--doctor", "--json"])
+    w.cli.main()
+    doc_payload = json.loads(capsys.readouterr().out)
+    assert doc_payload["passed"] is True and doc_payload["ffmpeg"]["nvenc"] is True
+
+
+def test_dashboard_multi_worker_batch_progress_and_summary_excludes_skipped_speedup(monkeypatch, capsys):
+    """Wide dashboard shows multiple active render workers + batch_progress; batch summary excludes SKIPPED speedup."""
+    from io import StringIO
+    from rich.console import Console
+    from src.core.run_observation import RunObservation
+    from src.ui import dashboard, print_batch_summary_table
+
+    screen = Console(file=StringIO(), width=140)
+    monkeypatch.setattr(dashboard, "console", screen)
+    monkeypatch.setattr("src.hardware.scheduler.get_nv_vram_info", lambda: {"used_mb": 1200, "total_mb": 8192})
+
+    dash = PipelineDashboard("20260903", 0, total_prescreen=100, enabled=False, cam_name="育儿房", batch_progress="[2/5]")
+    dash.prescreen_done = 50
+    dash.last_prescreen_speed = "10.0文件/s"
+    dash.last_render_speed = "8.5s/批"
+    run = dash.observation = RunObservation("20260903", 0)
+    run.batch(1, "running", worker="nv_0")
+    run.batch(2, "running", worker="qsv_0")
+    with screen.capture() as cap:
+        screen.print(dash._generate_view())
+    rendered = cap.get()
+    assert "[2/5]" in rendered
+    assert "nv_0" in rendered and "qsv_0" in rendered
+    assert "10.0文件/s" in rendered and "8.5s/批" in rendered
+
+    # Batch summary table: 1 executed day (1000s input / 100s wall = 10.0x) + 1 skipped day (86400s input / 0.05s wall)
+    monkeypatch.setattr(dashboard, "console", Console(width=220))
+    print_batch_summary_table([
+        {
+            "date": "20260901", "cam_index": 0, "cam_name": "baby_room", "total_files": 10,
+            "input_duration_s": 86400.0, "vlog_duration_s": 1200.0, "condensation_ratio": 72.0,
+            "output_size_mb": 2000.0, "wall_clock_s": 0.05, "speedup_x": 1728000.0, "status": "SKIPPED",
+        },
+        {
+            "date": "20260902", "cam_index": 0, "cam_name": "baby_room", "total_files": 10,
+            "input_duration_s": 1000.0, "vlog_duration_s": 100.0, "condensation_ratio": 10.0,
+            "output_size_mb": 200.0, "wall_clock_s": 100.0, "speedup_x": 10.0, "status": "SUCCESS",
+        },
+    ])
+    summary_text = capsys.readouterr().out
+    assert "1 成功 · 1 跳过" in summary_text
+    assert "10.0×" in summary_text
+    assert "1728000" not in summary_text
+
+
+def test_cli_rejects_nonpositive_days_and_conflicting_dry_run_modes(cli_workspace, monkeypatch):
+    """--days <= 0 and contradictory --dry-run + mutating flag combinations exit 2 without DB mutation."""
+    from types import SimpleNamespace
+    from src.ui import build_arg_parser, resolve_cli_dates
+
+    parser = build_arg_parser()
+    for bad in ("0", "-1"):
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["--days", bad])
+        assert exc_info.value.code == 2
+    with pytest.raises(ValueError):
+        resolve_cli_dates(SimpleNamespace(date=None, date_range=None, days=0))
+
+    w = cli_workspace
+    before = list(w.db.conn.iterdump())
+    for bad_argv in (
+        ["main.py", "--dry-run", "--exclude", "cam0_20260901.mp4"],
+        ["main.py", "--dry-run", "--migrate-root", "A", "B"],
+        ["main.py", "--dry-run", "--scan"],
+        ["main.py", "--status", "--reanalyze"],
+    ):
+        monkeypatch.setattr("sys.argv", bad_argv)
+        with pytest.raises(SystemExit) as exc_info:
+            w.cli.main()
+        assert exc_info.value.code == 2
+    assert list(w.db.conn.iterdump()) == before
+
+
+def test_cli_dry_run_and_status_keep_v0_db_untouched_and_handle_missing_db(tmp_path, monkeypatch, capsys):
+    """Real --dry-run and --status open SQLite read-only without upgrading user_version or creating DB."""
+    import sqlite3
+    import main as cli
+    import src.core.database as db_mod
+
+    # 1. Missing DB must not be created by --status or --dry-run
+    missing_db = tmp_path / "not_created.db"
+    monkeypatch.setattr(db_mod, "DB_PATH", missing_db)
+    monkeypatch.setattr(cli, "load_config", lambda *a, **k: {})
+    for argv in (["main.py", "--status", "--json"], ["main.py", "--dry-run", "--json"]):
+        monkeypatch.setattr("sys.argv", argv)
+        cli.main()
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["groups"] == []
+        assert not missing_db.exists()
+
+    # 2. Existing user_version=0 DB stays at user_version=0 after --dry-run and --status
+    v0_db = tmp_path / "real_v0.db"
+    raw = sqlite3.connect(str(v0_db))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE file_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT UNIQUE NOT NULL,
+                cam_index INTEGER NOT NULL,
+                date TEXT NOT NULL,
+                file_start_time TEXT NOT NULL,
+                file_end_time TEXT NOT NULL,
+                file_duration REAL DEFAULT 60.0,
+                prescreen_status TEXT DEFAULT 'PENDING',
+                analysis_status TEXT DEFAULT 'PENDING'
+            );
+            CREATE TABLE segments (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT NULL, start_time REAL, end_time REAL, state TEXT);
+            CREATE TABLE render_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, cam_index INTEGER, status TEXT, output_file TEXT, error_msg TEXT);
+            CREATE INDEX idx_segments_file ON segments(file_id);
+            INSERT INTO file_tasks (filepath, cam_index, date, file_start_time, file_end_time)
+            VALUES ('clip.mp4', 0, '20261110', '20261110000000', '20261110000100');
+            PRAGMA user_version = 0;
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    monkeypatch.setattr(db_mod, "DB_PATH", v0_db)
+    for argv in (["main.py", "--dry-run", "--json"], ["main.py", "--status", "--json"]):
+        monkeypatch.setattr("sys.argv", argv)
+        cli.main()
+        payload = json.loads(capsys.readouterr().out)
+        assert len(payload["groups"]) == 1
+
+    check = sqlite3.connect(str(v0_db))
+    try:
+        assert check.execute("PRAGMA user_version").fetchone()[0] == 0
+    finally:
+        check.close()
+
+
+def test_unregistered_camera_alias_does_not_hit_another_registered_camera(tmp_path):
+    """Configured alias not yet in camera_registry must raise ValueError instead of returning positional index 0."""
+    from src.ui import resolve_cli_camera
+    from src.core.database import VlogDatabase
+
+    db = VlogDatabase(tmp_path / "unreg_alias.db")
+    try:
+        with db._lock:
+            # Camera B is registered first at cam_index=0; Camera A is at position 0 in config but NOT in DB.
+            db._camera_index("BBBBBBBBBBBB:channel0", 0)
+            db.conn.commit()
+        cfg = {
+            "cameras": {
+                "AAAAAAAAAAAA": {"alias": "unregistered_cam", "profile": "nursery"},
+                "BBBBBBBBBBBB": {"alias": "registered_cam", "profile": "living"},
+            }
+        }
+        assert resolve_cli_camera("registered_cam", db=db, config=cfg) == 0
+        with pytest.raises(ValueError, match="不能为空"):
+            resolve_cli_camera("   ", db=db, config=cfg)
+        # Configured alias takes precedence even when it resembles another MAC suffix.
+        cfg["cameras"]["AAAAAAAAAAAA"]["profile"] = "bbbb"
+        with pytest.raises(ValueError, match="尚未登记"):
+            resolve_cli_camera("bbbb", db=db, config=cfg)
+        with pytest.raises(ValueError, match="尚未登记"):
+            resolve_cli_camera("unregistered_cam", db=db, config=cfg)
+    finally:
+        db.close()
+
+
+def test_cli_failed_reanalyze_executes_groups_whose_only_failure_was_file_task(cli_workspace, monkeypatch):
+    """--failed --reanalyze resets slice-only FAILED groups to PENDING and still runs them."""
+    w = cli_workspace
+    # Mark only a file_task as FAILED (no render_tasks row at all)
+    w.db.set_prescreen_result("cam1_20260902.mp4", "FAILED", error_msg="transient decode error")
+    monkeypatch.setattr("sys.argv", ["main.py", "--cam", "1", "--failed", "--reanalyze", "--no-tui"])
+    w.cli.main()
+
+    assert w.db.get_file_task("cam1_20260902.mp4")["prescreen_status"] == "PENDING"
+    assert [(c.args[1], c.args[2]) for c in w.processor.call_args_list] == [("20260902", 1)]
+
+
+def test_failed_reanalysis_restarts_after_scan_and_day_interruption(cli_workspace, monkeypatch):
+    from src.pipeline import filter_failed_groups
+
+    w = cli_workspace
+    source = "cam1_20260902.mp4"
+    w.db.set_prescreen_result(source, "FAILED")
+    args = ["main.py", "--cam", "1", "--failed", "--reanalyze", "--no-tui", "--no-render"]
+    monkeypatch.setattr("sys.argv", args)
+    with monkeypatch.context() as ctx:
+        def unavailable(*args, **kwargs):
+            raise OSError("disconnected during scan")
+        ctx.setattr(w.cli, "scan_directory", unavailable)
+        with pytest.raises(OSError, match="disconnected"):
+            w.cli.main()
+    assert w.db.get_file_task(source)["prescreen_status"] == "FAILED"
+    w.processor.side_effect = [False, True]
+    with pytest.raises(SystemExit):
+        w.cli.main()
+    key = [("20260902", 1)]
+    assert w.db.get_file_task(source)["prescreen_status"] == "PENDING"
+    assert filter_failed_groups(w.db, key) == key
+    from src.ui import build_status_report
+    assert [(g["date"], g["cam_index"]) for g in build_status_report(w.db, only_failed=True)["groups"]] == key
+    w.db.set_prescreen_result(source, "STATIC")
+    w.cli.main()
+    assert w.db.get_file_task(source)["prescreen_status"] == "STATIC"
+    assert filter_failed_groups(w.db, key) == []
+
+
+def test_reanalysis_preview_blocks_whole_selection(cli_workspace, monkeypatch, capsys):
+    w = cli_workspace
+    w.db.set_render_status("20260901", 1, "COMPLETED")
+    args = ["main.py", "--cam", "1", "--dry-run", "--reanalyze", "--json"]
+    monkeypatch.setattr("sys.argv", args)
+    w.cli.main()
+    assert json.loads(capsys.readouterr().out)["action_counts"] == {
+        "REQUIRES_FORCE_RENDER": 1, "BATCH_BLOCKED": 1,
+    }
+    monkeypatch.setattr("sys.argv", args + ["--force-render"])
+    w.cli.main()
+    assert json.loads(capsys.readouterr().out)["action_counts"] == {"REANALYZE_AND_RENDER": 2}

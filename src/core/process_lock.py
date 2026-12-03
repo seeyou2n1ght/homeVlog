@@ -72,7 +72,11 @@ def day_task_lease(database_path, temp_dir, output_path, date, cam_index):
     with ExitStack() as stack:
         for path in sorted(set(paths),key=str):
             stack.enter_context(exclusive_file_lock(path,conflict=f'Day task already owned: {date} cam{cam_index}; resource={path}'))
-        yield
+        try:
+            yield
+        finally:
+            from src.hardware.ffmpeg import FFmpegProcessRegistry
+            FFmpegProcessRegistry.retain_worker_leases(stack)
 
 
 class OwnedProcessJob:

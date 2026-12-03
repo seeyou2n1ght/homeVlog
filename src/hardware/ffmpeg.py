@@ -80,6 +80,7 @@ class FFmpegProcessRegistry:
     _starting = {}
     _lock = threading.Lock()
     _interrupted = False
+    _pending_workers: set[threading.Thread] = set()
 
     @staticmethod
     def has_exited(proc):
@@ -233,6 +234,36 @@ class FFmpegProcessRegistry:
             cls._deferred[key] = dict(proc=proc, io_sem=io_sem, readers=threads)
 
     @classmethod
+    def defer_worker(cls, thread):
+        with cls._lock:
+            cls._pending_workers.add(thread)
+            cls._interrupted = True
+
+    @classmethod
+    def retain_worker_leases(cls, stack):
+        """Keep the kernel locks held even when the cancelled caller returns."""
+        with cls._lock:
+            workers = [t for t in cls._pending_workers if t.is_alive()]
+        if not workers:
+            return
+        retained = stack.pop_all()
+
+        def release_after_exit():
+            # A manager may register a blocked child while exiting.
+            pending = workers
+            while pending:
+                for worker in pending:
+                    worker.join()
+                with cls._lock:
+                    pending = [t for t in cls._pending_workers if t.is_alive()]
+            retained.close()
+
+        try:
+            threading.Thread(target=release_after_exit, name="release-day-leases", daemon=True).start()
+        except RuntimeError:
+            release_after_exit()
+
+    @classmethod
     def reap_cleanups(cls):
         """Release deferred permits once exit, Job closure and readers agree.
 
@@ -255,7 +286,8 @@ class FFmpegProcessRegistry:
                 for stream in (proc.stdout, proc.stderr):
                     if stream is not None:
                         stream.close()
-                item['io_sem'].release()
+                if item['io_sem'] is not None:
+                    item['io_sem'].release()
             except Exception as error:
                 logger.error("Deferred FFmpeg cleanup failed for %s: %s", key, error)
                 continue
@@ -264,7 +296,8 @@ class FFmpegProcessRegistry:
             cls._jobs.pop(key, None)
             recovered.append(key)
             logger.info("Recovered deferred FFmpeg I/O permit for %s", key)
-        return dict(recovered=recovered, pending=list(cls._deferred))
+        cls._pending_workers = {worker for worker in cls._pending_workers if worker.is_alive()}
+        return dict(recovered=recovered, pending=[*cls._deferred, *(w.name for w in cls._pending_workers)])
 
     @classmethod
     def _require_cleanups_locked(cls):
@@ -388,7 +421,11 @@ def run_ffmpeg(
     io_sem = get_disk_semaphore() if io_lease is None else io_lease
     # AGENTS.md 铁律：acquire 必须带 timeout 并重试，禁止无限阻塞
     admission = {} if io_timeout is None else {"timeout": io_timeout, "retries": 1}
+    if cancel_event is not None:
+        admission["cancel_event"] = cancel_event
     if not acquire_with_retry(io_sem, **admission):
+        if cancel_event is not None and cancel_event.is_set():
+            return FFmpegResult(-9, b"", b"cancelled during I/O admission")
         if FFmpegProcessRegistry.is_interrupted():
             return FFmpegResult(-1, b"", b"interrupted")
         logger.warning("run_ffmpeg: io semaphore acquire timeout")
@@ -407,6 +444,8 @@ def run_ffmpeg(
     cancel_done = threading.Event() if cancel_event is not None else None
     cancel_watcher = None
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return FFmpegResult(-9, b"", b"cancelled before process start")
         try:
             proc = FFmpegProcessRegistry.start(key,cmd,**kwargs)
             if cancel_event is not None:

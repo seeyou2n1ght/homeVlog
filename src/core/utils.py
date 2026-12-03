@@ -289,6 +289,13 @@ def parse_res(spec: str) -> tuple[int, int]:
     return int(parts[0]), int(parts[1])
 
 
+def runtime_temp_dir(base_dir: Path | None = None) -> Path:
+    """Return the ephemeral per-run temp directory (`temp/runtime`), creating it on demand."""
+    d = (base_dir if base_dir is not None else TEMP_DIR) / "runtime"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def cleanup_temp_artifacts(clean_batches: bool = False) -> int:
     from src.core.process_lock import workspace_lease
     with workspace_lease(TEMP_DIR):
@@ -299,7 +306,7 @@ def _cleanup_temp_artifacts_owned(clean_batches: bool = False) -> int:
     """清理 temp/ 下上次运行遗留的中间临时产物。
 
     默认 clean_batches=False：保留已渲染完成的完整 _batch*.mp4，仅清理未完成的 *.tmp.mp4、
-    滤镜脚本 _fc_*.txt、日志 _stderr_*.log 与拼接列表 .concat_*.txt，保障断点续传复用。
+    temp/runtime/ 下的所有临时脚本/日志/预编码音频，以及根目录遗留的旧格式碎片，保障断点续传复用。
     当 clean_batches=True（如用户传入 --clean-temp 时）：全量清理所有批次成片。
     返回清理的文件数。
     """
@@ -307,8 +314,10 @@ def _cleanup_temp_artifacts_owned(clean_batches: bool = False) -> int:
     if not TEMP_DIR.exists():
         return 0
     patterns = [
-        "*.tmp.mp4", "_batch*.tmp.mp4", "_fc_*.txt", "_stderr_*.log", ".pipe_decode_*.log", ".pipe_win_*.log",
-        ".concat_*.txt", "_edl_*.ffconcat", "_render_stage/*.mp4",
+        "*.tmp.mp4", "_batch*.tmp.mp4", "_fc_*.txt", "_stderr_*.log",
+        ".pipe_decode_*.log", ".pipe_win_*.log", ".pipe_coarse_*.log",
+        ".concat_*.txt", ".concat_audio_*.m4a", "_edl_*.ffconcat",
+        "runtime/*", "_render_stage/*.mp4",
         "_render_stage/*.part", "staging/*.mp4", "staging/*.part",
         "scripts/*", "_batch*.json.tmp", ".task_locks/batch-*.lock",
     ]

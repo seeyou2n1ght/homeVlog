@@ -97,6 +97,19 @@ def file_identity(path: str | Path) -> list:
         return [str(p), None, None]
 
 
+class AnalysisInputChanged(RuntimeError):
+    def __init__(self, filepath):
+        super().__init__(f"Analyzed input changed before publication: {Path(filepath).name}")
+        self.filepath = filepath
+
+
+def verify_analysis_inputs(rows, config):
+    for row in rows:
+        expected = row.get("processing_fingerprint")
+        if expected and processing_fingerprint(row["filepath"], config) != expected:
+            raise AnalysisInputChanged(row["filepath"])
+
+
 def processing_fingerprint(filepath: str | Path, config: dict) -> str:
     """Deterministic hashing of media file identity and analysis configuration parameters."""
     from src.core.config import PROJECT_ROOT
@@ -126,7 +139,7 @@ def processing_fingerprint(filepath: str | Path, config: dict) -> str:
     payload = [
         2,
         [source],
-        "analysis-v5-ordered-prescreen-prior",
+        "analysis-v7-prescreen-predecessor",
         "analysis",
         0,
         {},

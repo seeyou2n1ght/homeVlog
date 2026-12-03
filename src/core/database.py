@@ -1,15 +1,16 @@
 import math
 import json
+import re
 import sqlite3
 import threading
 import logging
 from dataclasses import asdict, is_dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import time
 
 from src.core.config import DB_PATH
-from src.core.identity import camera_key, ts_to_unix
+from src.core.identity import camera_key, parse_filename, ts_to_unix
 
 logger = logging.getLogger("homevlog")
 
@@ -18,6 +19,15 @@ def is_skipped_source(row: dict) -> bool:
     """Terminal source exclusions are recorded, but never rendered/probed again."""
     return (row.get("prescreen_status") in ("SKIPPED_EMPTY", "SKIPPED_EXCLUDED")
             or row.get("analysis_status") in ("SKIPPED_EXCLUDED", "SKIPPED_CORRUPT"))
+
+def pending_reanalysis_groups(conn: sqlite3.Connection) -> set[tuple[str, int]]:
+    """Read-only commands may open a v0/v1 archive before the first writable upgrade."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_reanalysis'").fetchone():
+        return set()
+    return {(r["date"], r["cam_index"]) for r in conn.execute("SELECT date, cam_index FROM pending_reanalysis")}
+
+
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -69,6 +79,13 @@ CREATE TABLE IF NOT EXISTS render_tasks (
     retry_count INTEGER DEFAULT 0,
     error_msg TEXT,
     updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+    last_run_id TEXT,
+    delivered_at TEXT,
+    output_size_bytes INTEGER,
+    vlog_duration_s REAL,
+    source_duration_s REAL,
+    config_hash TEXT,
+    max_clock_error_ticks INTEGER,
     UNIQUE(date, cam_index)
 );
 
@@ -92,18 +109,48 @@ CREATE TABLE IF NOT EXISTS human_reviews (
 CREATE INDEX IF NOT EXISTS idx_file_tasks_date ON file_tasks(date, cam_index);
 CREATE INDEX IF NOT EXISTS idx_file_tasks_prescreen ON file_tasks(prescreen_status);
 CREATE INDEX IF NOT EXISTS idx_file_tasks_analysis ON file_tasks(analysis_status);
-CREATE INDEX IF NOT EXISTS idx_segments_file ON segments(file_id);
-CREATE INDEX IF NOT EXISTS idx_segments_file_time ON segments(file_id, start_time);
 CREATE INDEX IF NOT EXISTS idx_segments_state ON segments(state);
 CREATE INDEX IF NOT EXISTS idx_render_tasks_status ON render_tasks(status);
 """
 
+_RENDER_TASK_DELIVERY_COLUMNS = (
+    ("last_run_id", "TEXT"),
+    ("delivered_at", "TEXT"),
+    ("output_size_bytes", "INTEGER"),
+    ("vlog_duration_s", "REAL"),
+    ("source_duration_s", "REAL"),
+    ("config_hash", "TEXT"),
+    ("max_clock_error_ticks", "INTEGER"),
+)
+
 
 class VlogDatabase:
-    def __init__(self, db_path: Path | None = None):
+    def __init__(self, db_path: Path | None = None, *, read_only: bool = False):
         self.db_path = Path(db_path) if db_path is not None else DB_PATH
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
         self._lock = threading.RLock()
+        if read_only:
+            if not self.db_path.is_file():
+                raise FileNotFoundError(f"Database file not found: {self.db_path}")
+            uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, timeout=15.0, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            try:
+                self._conn.execute("PRAGMA busy_timeout = 10000;")
+                self._conn.execute("PRAGMA query_only = ON;")
+                task_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(file_tasks)")}
+                segment_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(segments)")}
+                if "analysis_segments" in task_columns or "filepath" in segment_columns:
+                    raise RuntimeError(
+                        f"Legacy HomeVlog database at {self.db_path}. "
+                        "Back up and move the existing database, then restart to initialize a new database."
+                    )
+            except Exception:
+                self._conn.close()
+                raise
+            return
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -117,9 +164,50 @@ class VlogDatabase:
                 )
             self._conn.execute("PRAGMA foreign_keys = ON;")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_schema()
         except Exception:
             self._conn.close()
             raise
+
+    def _migrate_schema(self) -> None:
+        """Apply idempotent, versioned SQLite schema migrations atomically via PRAGMA user_version."""
+        if int(self._conn.execute("PRAGMA user_version").fetchone()[0]) >= SCHEMA_VERSION:
+            return
+        # Python sqlite3's default isolation_level only auto-begins on DML, leaving DDL
+        # (DROP INDEX / ALTER TABLE) and PRAGMA autocommitted. Switch to manual mode and
+        # run the entire migration inside an explicit BEGIN IMMEDIATE transaction.
+        prev_isolation = self._conn.isolation_level
+        self._conn.isolation_level = None
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                current = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+                if current < 1:
+                    # UNIQUE(file_id, start_time, end_time) already covers file_id and (file_id, start_time).
+                    self._conn.execute("DROP INDEX IF EXISTS idx_segments_file")
+                    self._conn.execute("DROP INDEX IF EXISTS idx_segments_file_time")
+                    existing_cols = {
+                        row["name"] for row in self._conn.execute("PRAGMA table_info(render_tasks)")
+                    }
+                    for col_name, col_type in _RENDER_TASK_DELIVERY_COLUMNS:
+                        if col_name not in existing_cols:
+                            self._conn.execute(
+                                f"ALTER TABLE render_tasks ADD COLUMN {col_name} {col_type}"
+                            )
+                if current < 2:
+                    self._conn.execute(
+                        """CREATE TABLE IF NOT EXISTS pending_reanalysis (
+                               date TEXT NOT NULL, cam_index INTEGER NOT NULL, PRIMARY KEY(date, cam_index)
+                           )"""
+                    )
+                    self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+        finally:
+            self._conn.isolation_level = prev_isolation
 
     def _camera_index(self, identity, preferred):
         row = self.conn.execute("SELECT cam_index FROM camera_registry WHERE camera_id=?", (identity,)).fetchone()
@@ -135,6 +223,59 @@ class VlogDatabase:
             self.conn.execute("UPDATE file_tasks SET processing_fingerprint=? WHERE filepath=?", (fingerprint,filepath))
             self.conn.commit()
 
+    @staticmethod
+    def _scanner_extent(filepath):
+        """Rebuild nominal placement from the filename when discarding measured metadata."""
+        info = parse_filename(PureWindowsPath(filepath).name)
+        if info is None:
+            return None, None
+        return info["end_ts"] - info["start_ts"], info["file_end_time"]
+
+    def _reset_analysis(self, paths):
+        """Invalidate derived media facts and decisions in the caller's transaction."""
+        self.conn.executemany(
+            """UPDATE file_tasks
+               SET prescreen_status='PENDING', analysis_status='PENDING', retry_count=0,
+                   prescreen_result=NULL, processing_fingerprint=NULL, error_msg=NULL,
+                   decode_completion=NULL, duration_verified=0, has_audio=0,
+                   file_duration=COALESCE(?, file_duration), file_end_time=COALESCE(?, file_end_time)
+               WHERE filepath=?""",
+            [(*self._scanner_extent(path), path) for path in paths],
+        )
+        self.conn.executemany(
+            "DELETE FROM segments WHERE file_id=(SELECT id FROM file_tasks WHERE filepath=?)",
+            [(path,) for path in paths],
+        )
+
+    def reanalysis_blockers(self, groups, force_render):
+        if force_render:
+            return set()
+        with self._lock:
+            completed = self.conn.execute("SELECT date, cam_index FROM render_tasks WHERE status='COMPLETED'")
+            return set(groups).intersection((row["date"], row["cam_index"]) for row in completed)
+
+    def begin_reanalysis(self, date, cam_index):
+        """Called under the day lease. Keep interrupted reanalysis discoverable by --failed."""
+        key = (date, cam_index)
+        with self._lock, self.conn:
+            inserted = self.conn.execute(
+                "INSERT OR IGNORE INTO pending_reanalysis(date, cam_index) VALUES (?, ?)", key,
+            )
+            if not inserted.rowcount:
+                return
+            paths = [r["filepath"] for r in self.conn.execute(
+                "SELECT filepath FROM file_tasks WHERE date=? AND cam_index=?", key
+            )]
+            self._reset_analysis(paths)
+
+    def finish_reanalysis(self, date, cam_index):
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM pending_reanalysis WHERE date=? AND cam_index=?", (date, cam_index))
+
+    def reset_source_analysis(self, filepath):
+        with self._lock, self.conn:
+            self._reset_analysis([filepath])
+
     def invalidate_stale_results(self, date, cam_index, config):
         from src.core.identity import processing_fingerprint
         with self._lock:
@@ -144,20 +285,11 @@ class VlogDatabase:
                 (date, cam_index),
             ).fetchall()
         # Verify every identity before changing any task in this day lease.
-        stale = [(path,) for path, saved in rows if saved != processing_fingerprint(path, config)]
+        stale = [path for path, saved in rows if saved != processing_fingerprint(path, config)]
         if not stale:
             return 0
         with self._lock, self.conn:
-            self.conn.executemany(
-                """UPDATE file_tasks
-                   SET prescreen_status='PENDING', analysis_status='PENDING', retry_count=0
-                   WHERE filepath=?""",
-                stale,
-            )
-            self.conn.executemany(
-                "DELETE FROM segments WHERE file_id=(SELECT id FROM file_tasks WHERE filepath=?)",
-                stale,
-            )
+            self._reset_analysis(stale)
             self.conn.execute(
                 "UPDATE render_tasks SET status='PENDING' WHERE date=? AND cam_index=?",
                 (date, cam_index),
@@ -267,6 +399,154 @@ class VlogDatabase:
                 logger.error("DB error in add_file_task for %s: %s", filepath, e)
                 self.conn.rollback()
                 raise
+
+    def add_file_tasks_batch(self, tasks: list[dict]) -> tuple[int, int]:
+        """Batch-register scanned file tasks inside one transaction (returns (added, skipped))."""
+        if not tasks:
+            return 0, 0
+        with self._lock:
+            try:
+                if not self.conn.in_transaction:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                existing: set[str] = set()
+                paths = [str(t["filepath"]) for t in tasks]
+                for i in range(0, len(paths), 500):
+                    chunk = paths[i:i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    rows = self.conn.execute(
+                        f"SELECT filepath FROM file_tasks WHERE filepath IN ({ph})",
+                        chunk,
+                    ).fetchall()
+                    existing.update(r[0] for r in rows)
+
+                added = 0
+                skipped = 0
+                to_insert: list[tuple] = []
+                cam_cache: dict[str, int] = {}
+                seen_in_batch: set[str] = set()
+                for t in tasks:
+                    fp = str(t["filepath"])
+                    if fp in existing or fp in seen_in_batch:
+                        skipped += 1
+                        continue
+                    seen_in_batch.add(fp)
+                    identity = camera_key(fp, int(t["cam_index"]))
+                    cam_idx = cam_cache.get(identity)
+                    if cam_idx is None:
+                        cam_idx = self._camera_index(identity, int(t["cam_index"]))
+                        cam_cache[identity] = cam_idx
+                    to_insert.append((
+                        fp,
+                        cam_idx,
+                        t["date"],
+                        t["file_start_time"],
+                        t["file_end_time"],
+                        float(t.get("file_duration", 0.0)),
+                        identity,
+                    ))
+                if to_insert:
+                    self.conn.executemany(
+                        """INSERT INTO file_tasks
+                           (filepath, cam_index, date, file_start_time, file_end_time, file_duration, camera_id)
+                           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(filepath) DO NOTHING""",
+                        to_insert,
+                    )
+                    added = len(to_insert)
+                self.conn.commit()
+                return added, skipped
+            except Exception as e:
+                logger.error("DB error in add_file_tasks_batch (%d items): %s", len(tasks), e)
+                self.conn.rollback()
+                raise
+
+    @staticmethod
+    def _extract_physical_channel(old_cam_id: str | None, filepath: str) -> int:
+        """Preserve the camera's physical channel (never logical cam_index)."""
+        if old_cam_id:
+            match = re.search(r":channel(\d+)$", str(old_cam_id))
+            if match:
+                return int(match.group(1))
+        parsed = parse_filename(PureWindowsPath(filepath).name)
+        if parsed is not None:
+            return int(parsed["cam_index"])
+        return 0
+
+    def migrate_source_root(
+        self,
+        old_prefix: str,
+        new_prefix: str,
+        *,
+        config: dict | None = None,
+    ) -> dict[str, int]:
+        """Rewrite stored source path prefixes inside one transaction.
+
+        - Preserves each camera's physical channel (from existing camera_id or filename) so
+          two cameras that both emit `00_*.mp4` keep their original logical cam_index.
+        - Never fabricates a new `processing_fingerprint` from the destination path: without
+          persisted byte/config continuity proof, cached fingerprints are invalidated (cleared
+          to NULL) so undelivered days safely re-analyze via `invalidate_stale_results()`, while
+          already `COMPLETED` days keep their delivery protection unless `--force-render` is used.
+        """
+        import os
+        _ = config  # retained for signature compatibility; never used to fabricate fingerprints
+        old_clean = str(old_prefix).rstrip("\\/")
+        new_clean = str(new_prefix).rstrip("\\/")
+        if not old_clean or not new_clean:
+            raise ValueError("old_prefix and new_prefix must be non-empty")
+        old_norm = os.path.normcase(old_clean)
+        sep = "\\" if "\\" in new_clean and "/" not in new_clean else os.sep
+
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            registered = {
+                row["camera_id"]: row["cam_index"]
+                for row in self.conn.execute("SELECT camera_id, cam_index FROM camera_registry")
+            }
+            updates = []
+            renames = {}
+            invalidated = 0
+            rows = self.conn.execute(
+                "SELECT id, filepath, cam_index, camera_id, processing_fingerprint FROM file_tasks"
+            )
+            for row in rows:
+                old_path = row["filepath"]
+                normalized = os.path.normcase(old_path)
+                if normalized != old_norm and not normalized.startswith((old_norm + "\\", old_norm + "/")):
+                    continue
+                suffix = old_path[len(old_clean):].lstrip("\\/")
+                new_path = f"{new_clean}{sep}{suffix}" if suffix else new_clean
+                old_id = row["camera_id"]
+                index = row["cam_index"]
+                channel = self._extract_physical_channel(old_id, new_path)
+                new_id = camera_key(new_path, channel)
+                owner = registered.setdefault(new_id, index)
+                if owner != index:
+                    raise ValueError(f"机位迁移冲突：原机位 {index} 的目标身份已登记为机位 {owner}")
+                if old_id and old_id != new_id:
+                    renames[old_id] = new_id
+                updates.append((new_path, new_id, *self._scanner_extent(new_path), row["id"]))
+                invalidated += row["processing_fingerprint"] is not None
+
+            cam_updated = 0
+            for old_id, new_id in renames.items():
+                cam_updated += self.conn.execute(
+                    "UPDATE camera_registry SET camera_id=? WHERE camera_id=?", (new_id, old_id)
+                ).rowcount
+            self.conn.executemany(
+                """UPDATE file_tasks
+                   SET filepath=?, camera_id=?, processing_fingerprint=NULL,
+                       file_duration=COALESCE(?, file_duration), file_end_time=COALESCE(?, file_end_time),
+                       decode_completion=NULL, duration_verified=0, has_audio=0,
+                       updated_at=datetime('now', 'localtime')
+                   WHERE id=?""",
+                updates,
+            )
+            return {
+                "matched": len(updates),
+                "file_tasks_updated": len(updates),
+                "camera_registry_updated": cam_updated,
+                "fingerprints_invalidated": invalidated,
+            }
 
     def set_prescreen_result(self, filepath: str, status: str, result_json: str = "", has_audio: int | None = None,
                              error_msg: str | None = None, *, fingerprint: str | None = None):
@@ -433,8 +713,8 @@ class VlogDatabase:
                         """UPDATE segments
                            SET state = ?
                            WHERE file_id = ?
-                             AND (start_time - file_start_offset) >= ? - 0.15
-                             AND (end_time - file_start_offset) <= ? + 0.15""",
+                             AND ABS((start_time - file_start_offset) - ?) <= 0.05
+                             AND ABS((end_time - file_start_offset) - ?) <= 0.05""",
                         updates,
                     )
                 self.conn.commit()
@@ -633,7 +913,7 @@ class VlogDatabase:
                 if self._conn is None:
                     return []
                 logger.error("DB error in get_all_file_tasks_for_date: %s", e)
-                return []
+                raise
 
     def upsert_render_task(self, date: str, cam_index: int, status: str = "PENDING"):
         with self._lock:
@@ -656,23 +936,53 @@ class VlogDatabase:
                     self.conn.rollback()
                 except Exception:
                     pass
+                raise
 
-    def set_render_status(self, date: str, cam_index: int, status: str, output_file: str = "",
-                          error_msg: str | None = None):
+    def set_render_status(
+        self,
+        date: str,
+        cam_index: int,
+        status: str,
+        output_file: str = "",
+        error_msg: str | None = None,
+        *,
+        run_id: str | None = None,
+        delivered_at: str | None = None,
+        output_size_bytes: int | None = None,
+        vlog_duration_s: float | None = None,
+        source_duration_s: float | None = None,
+        config_hash: str | None = None,
+        max_clock_error_ticks: int | None = None,
+    ):
         with self._lock:
             if self._conn is None:
                 return
             try:
+                if status == "COMPLETED" and delivered_at is None:
+                    delivered_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                 self.conn.execute(
                     """INSERT INTO render_tasks
-                       (date, cam_index, status, output_file, error_msg, updated_at)
-                       VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'))
+                       (date, cam_index, status, output_file, error_msg, updated_at,
+                        last_run_id, delivered_at, output_size_bytes, vlog_duration_s,
+                        source_duration_s, config_hash, max_clock_error_ticks)
+                       VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'), ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(date, cam_index) DO UPDATE SET
                          status=excluded.status,
-                         output_file=excluded.output_file,
+                         output_file=CASE WHEN excluded.output_file != '' THEN excluded.output_file ELSE render_tasks.output_file END,
                          error_msg=excluded.error_msg,
-                         updated_at=excluded.updated_at""",
-                    (date, cam_index, status, output_file, error_msg),
+                         updated_at=excluded.updated_at,
+                         last_run_id=COALESCE(excluded.last_run_id, render_tasks.last_run_id),
+                         delivered_at=COALESCE(excluded.delivered_at, render_tasks.delivered_at),
+                         output_size_bytes=COALESCE(excluded.output_size_bytes, render_tasks.output_size_bytes),
+                         vlog_duration_s=COALESCE(excluded.vlog_duration_s, render_tasks.vlog_duration_s),
+                         source_duration_s=COALESCE(excluded.source_duration_s, render_tasks.source_duration_s),
+                         config_hash=COALESCE(excluded.config_hash, render_tasks.config_hash),
+                         max_clock_error_ticks=COALESCE(excluded.max_clock_error_ticks, render_tasks.max_clock_error_ticks)""",
+                    (
+                        date, cam_index, status, output_file, error_msg,
+                        run_id, delivered_at, output_size_bytes, vlog_duration_s,
+                        source_duration_s, config_hash, max_clock_error_ticks,
+                    ),
                 )
                 self.conn.commit()
             except Exception as e:
@@ -685,6 +995,23 @@ class VlogDatabase:
                     pass
 
                 raise
+
+    def get_render_task(self, date: str, cam_index: int) -> dict | None:
+        with self._lock:
+            if self._conn is None:
+                return None
+            row = self.conn.execute(
+                "SELECT * FROM render_tasks WHERE date=? AND cam_index=?",
+                (date, cam_index),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_all_render_tasks(self) -> dict[tuple[str, int], dict]:
+        with self._lock:
+            if self._conn is None:
+                return {}
+            rows = self.conn.execute("SELECT * FROM render_tasks").fetchall()
+            return {(r["date"], r["cam_index"]): dict(r) for r in rows}
 
     def is_render_completed(self, date: str, cam_index: int) -> bool:
         with self._lock:

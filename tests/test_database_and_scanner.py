@@ -723,3 +723,446 @@ def test_foreign_key_persistence_across_reconnect(tmp_path):
         assert db2.conn.execute("SELECT count(*) FROM segments").fetchone()[0] == 0
     finally:
         db2.close()
+
+
+def test_schema_v0_migration_drops_redundant_indexes_and_adds_delivery_columns(tmp_path):
+    """Legacy user_version=0 DB upgrades idempotently to the current version without data loss."""
+    db_path = tmp_path / "legacy_v0.db"
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE file_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT UNIQUE NOT NULL,
+                cam_index INTEGER NOT NULL,
+                date TEXT NOT NULL,
+                file_start_time TEXT NOT NULL,
+                file_end_time TEXT NOT NULL,
+                file_duration REAL DEFAULT 0.0,
+                prescreen_status TEXT DEFAULT 'PENDING',
+                prescreen_result TEXT,
+                analysis_status TEXT DEFAULT 'PENDING',
+                retry_count INTEGER DEFAULT 0,
+                error_msg TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                has_audio INTEGER DEFAULT -1,
+                duration_verified INTEGER DEFAULT 0,
+                processing_fingerprint TEXT
+            );
+            CREATE TABLE segments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL,
+                start_time REAL NOT NULL,
+                end_time REAL NOT NULL,
+                duration REAL NOT NULL,
+                state TEXT NOT NULL,
+                avg_motion_score REAL DEFAULT 0.0,
+                max_motion_score REAL DEFAULT 0.0,
+                is_verified_human INTEGER DEFAULT 0,
+                yolo_confidence REAL DEFAULT 0.0,
+                audio_score REAL DEFAULT 0.0,
+                label TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (file_id) REFERENCES file_tasks(id) ON DELETE CASCADE,
+                UNIQUE(file_id, start_time, end_time)
+            );
+            CREATE TABLE render_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                cam_index INTEGER NOT NULL,
+                status TEXT DEFAULT 'PENDING',
+                output_file TEXT,
+                total_segments INTEGER DEFAULT 0,
+                completed_batches INTEGER DEFAULT 0,
+                error_msg TEXT,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(date, cam_index)
+            );
+            CREATE INDEX idx_segments_file ON segments(file_id);
+            CREATE INDEX idx_segments_file_time ON segments(file_id, start_time, end_time);
+            INSERT INTO render_tasks (date, cam_index, status, output_file)
+            VALUES ('20261001', 0, 'COMPLETED', 'output/DailyVlog_20261001_cam0.mp4');
+            PRAGMA user_version = 0;
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    db = VlogDatabase(db_path=db_path)
+    try:
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        indexes = {row[0] for row in db.conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        assert "idx_segments_file" not in indexes
+        assert "idx_segments_file_time" not in indexes
+        cols = {row[1] for row in db.conn.execute("PRAGMA table_info(render_tasks)").fetchall()}
+        for expected in (
+            "last_run_id", "delivered_at", "output_size_bytes",
+            "vlog_duration_s", "source_duration_s", "config_hash", "max_clock_error_ticks",
+        ):
+            assert expected in cols
+        row = db.get_render_task("20261001", 0)
+        assert row is not None and row["status"] == "COMPLETED"
+        assert row["output_file"] == "output/DailyVlog_20261001_cam0.mp4"
+    finally:
+        db.close()
+
+    # Re-opening is idempotent
+    db_again = VlogDatabase(db_path=db_path)
+    try:
+        assert db_again.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    finally:
+        db_again.close()
+
+
+def test_set_render_status_persists_delivery_facts_and_batch_insert_and_migrate_root(tmp_path):
+    """Verify delivery facts persistence, batch scan insert, and source root migration."""
+    db_path = tmp_path / "facts_and_migrate.db"
+    db = VlogDatabase(db_path=db_path)
+    try:
+        old_root = str(tmp_path / "old_nas")
+        new_dir = tmp_path / "new_nas" / "cam_a"
+        new_dir.mkdir(parents=True)
+        migrated_clip = new_dir / "01_20261110100000_20261110101000.mp4"
+        migrated_clip.write_bytes(b"0" * 128)
+        old_clip = str(Path(old_root) / "cam_a" / "01_20261110100000_20261110101000.mp4")
+
+        inserted = db.add_file_tasks_batch([
+            {
+                "filepath": old_clip,
+                "cam_index": 0,
+                "date": "20261110",
+                "file_start_time": "20261110100000",
+                "file_end_time": "20261110101000",
+                "file_duration": 600.0,
+            },
+            {
+                "filepath": old_clip,
+                "cam_index": 0,
+                "date": "20261110",
+                "file_start_time": "20261110100000",
+                "file_end_time": "20261110101000",
+                "file_duration": 600.0,
+            },
+        ])
+        assert inserted == (1, 1)
+        with db._lock:
+            db._camera_index(f"{old_root}/cam_a", 0)
+            db.conn.commit()
+
+        db.set_render_status(
+            "20261110", 0, "COMPLETED",
+            output_file=str(tmp_path / "out.mp4"),
+            run_id="run-abc",
+            output_size_bytes=524_288_000,
+            vlog_duration_s=1250.5,
+            source_duration_s=86400.0,
+            config_hash="deadbeef12345678",
+            max_clock_error_ticks=2,
+        )
+        rt = db.get_render_task("20261110", 0)
+        assert rt["last_run_id"] == "run-abc"
+        assert rt["delivered_at"] is not None
+        assert rt["output_size_bytes"] == 524_288_000
+        assert rt["vlog_duration_s"] == pytest.approx(1250.5)
+        assert rt["source_duration_s"] == pytest.approx(86400.0)
+        assert rt["config_hash"] == "deadbeef12345678"
+        assert rt["max_clock_error_ticks"] == 2
+
+        # Subsequent non-delivery status update keeps existing delivery metadata via COALESCE
+        db.set_render_status("20261110", 0, "RENDERING")
+        rt2 = db.get_render_task("20261110", 0)
+        assert rt2["status"] == "RENDERING"
+        assert rt2["output_size_bytes"] == 524_288_000
+        assert rt2["last_run_id"] == "run-abc"
+
+        # Set prior fingerprint + segments so migrate_source_root invalidates stale fingerprint
+        db.set_prescreen_result(old_clip, "SUSPICIOUS", fingerprint="stale-old-prefix-fp")
+        db.set_analysis_result(old_clip, "ANALYZED", [{"start_time": 0.0, "end_time": 10.0, "state": "DYNAMIC"}])
+
+        db.set_file_metadata(old_clip, 1, 60, decode_completion={
+            "declared_duration_s": 120, "available_duration_s": 60, "complete": True,
+            "sample_period_s": 0.25, "reason": "EARLY_EOF",
+        })
+        # Replace destination with different content/size; migration must NOT fabricate a valid fingerprint
+        migrated_clip.write_bytes(b"X" * 512)
+        stats = db.migrate_source_root(old_root, str(tmp_path / "new_nas"), config={"detection": {}})
+        assert stats["file_tasks_updated"] == 1
+        assert stats["camera_registry_updated"] == 1
+        assert stats["fingerprints_invalidated"] == 1
+        migrated_row = db.get_file_task(str(migrated_clip))
+        assert migrated_row is not None
+        assert migrated_row["processing_fingerprint"] is None
+        assert db.get_file_task(old_clip) is None
+
+        # Next run's stale check invalidates the migrated task and clears old segments
+        invalidated = db.invalidate_stale_results("20261110", 0, {"detection": {}})
+        assert invalidated == 1
+        assert db.get_file_task(str(migrated_clip))["prescreen_status"] == "PENDING"
+        assert db.get_segments_for_file(str(migrated_clip)) == []
+        reset = db.get_file_task(str(migrated_clip))
+        assert (reset["duration_verified"], reset["has_audio"], reset["file_duration"]) == (0, 0, 600.0)
+        assert reset["file_end_time"] == "20261110101000"
+        db.set_prescreen_result(str(migrated_clip), "STATIC")
+        db.set_file_metadata(str(migrated_clip), 0, 30)
+        from src.stages.companion import unavailable_source_ranges
+        assert unavailable_source_ranges([db.get_file_task(str(migrated_clip))]) == []
+    finally:
+        db.close()
+
+
+def test_migrate_source_root_preserves_physical_channel_across_two_channel0_cameras(tmp_path):
+    """Two cameras both emitting 00_*.mp4 keep their logical cam_index after migration and rescan."""
+    old_a = tmp_path / "old_nas" / "cam_a"
+    old_b = tmp_path / "old_nas" / "cam_b"
+    new_a = tmp_path / "new_nas" / "cam_a"
+    new_b = tmp_path / "new_nas" / "cam_b"
+    for d in (old_a, old_b, new_a, new_b):
+        d.mkdir(parents=True)
+
+    clip_name = "00_20261110100000_20261110101000.mp4"
+    (old_a / clip_name).write_bytes(b"a1")
+    (old_b / clip_name).write_bytes(b"b1")
+    (new_a / clip_name).write_bytes(b"a1")
+    (new_b / clip_name).write_bytes(b"b1")
+
+    db = VlogDatabase(db_path=tmp_path / "two_cams.db")
+    try:
+        scan_directory(db, input_dir=[str(old_a), str(old_b)])
+        row_a = db.get_file_task(str(old_a / clip_name))
+        row_b = db.get_file_task(str(old_b / clip_name))
+        assert row_a["cam_index"] == 0 and row_b["cam_index"] == 1
+        assert row_b["camera_id"].endswith(":channel0")
+
+        stats = db.migrate_source_root(str(tmp_path / "old_nas"), str(tmp_path / "new_nas"))
+        assert stats["file_tasks_updated"] == 2
+        assert stats["camera_registry_updated"] == 2
+        migrated_b = db.get_file_task(str(new_b / clip_name))
+        assert migrated_b["cam_index"] == 1
+        assert migrated_b["camera_id"].endswith(":channel0")
+
+        # Add a brand-new channel-0 clip under camera B after migration and rescan
+        new_clip_b = new_b / "00_20261111100000_20261111101000.mp4"
+        new_clip_b.write_bytes(b"b2")
+        scan_directory(db, input_dir=[str(new_a), str(new_b)])
+        scanned_b2 = db.get_file_task(str(new_clip_b))
+        assert scanned_b2 is not None
+        assert scanned_b2["cam_index"] == 1
+        reg_count = db.conn.execute("SELECT COUNT(*) FROM camera_registry").fetchone()[0]
+        assert reg_count == 2
+    finally:
+        db.close()
+
+
+def test_schema_migration_rolls_back_atomically_on_alter_table_failure(tmp_path, monkeypatch):
+    """If ALTER TABLE fails mid-migration, dropped indexes, columns, and user_version all roll back."""
+    db_path = tmp_path / "rollback_v0.db"
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE file_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT UNIQUE NOT NULL,
+                cam_index INTEGER NOT NULL,
+                date TEXT NOT NULL,
+                file_start_time TEXT NOT NULL,
+                file_end_time TEXT NOT NULL,
+                file_duration REAL DEFAULT 0.0,
+                prescreen_status TEXT DEFAULT 'PENDING',
+                prescreen_result TEXT,
+                analysis_status TEXT DEFAULT 'PENDING',
+                retry_count INTEGER DEFAULT 0,
+                error_msg TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                has_audio INTEGER DEFAULT -1,
+                duration_verified INTEGER DEFAULT 0,
+                processing_fingerprint TEXT
+            );
+            CREATE TABLE segments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL,
+                start_time REAL NOT NULL,
+                end_time REAL NOT NULL,
+                duration REAL NOT NULL,
+                state TEXT NOT NULL,
+                FOREIGN KEY (file_id) REFERENCES file_tasks(id) ON DELETE CASCADE,
+                UNIQUE(file_id, start_time, end_time)
+            );
+            CREATE TABLE render_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                cam_index INTEGER NOT NULL,
+                status TEXT DEFAULT 'PENDING',
+                output_file TEXT,
+                total_segments INTEGER DEFAULT 0,
+                completed_batches INTEGER DEFAULT 0,
+                error_msg TEXT,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(date, cam_index)
+            );
+            CREATE INDEX idx_segments_file ON segments(file_id);
+            CREATE INDEX idx_segments_file_time ON segments(file_id, start_time, end_time);
+            PRAGMA user_version = 0;
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    real_connect = sqlite3.connect
+
+    def deny_alter_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_authorizer(
+            lambda action, *_: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_ALTER_TABLE else sqlite3.SQLITE_OK
+        )
+        return conn
+
+    monkeypatch.setattr("src.core.database.sqlite3.connect", deny_alter_connect)
+    with pytest.raises(sqlite3.DatabaseError):
+        VlogDatabase(db_path=db_path)
+
+    # Verify full rollback: user_version still 0, both old indexes intact, zero new columns added
+    check = real_connect(str(db_path))
+    try:
+        assert check.execute("PRAGMA user_version").fetchone()[0] == 0
+        indexes = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        assert "idx_segments_file" in indexes
+        assert "idx_segments_file_time" in indexes
+        cols = {r[1] for r in check.execute("PRAGMA table_info(render_tasks)").fetchall()}
+        assert "last_run_id" not in cols
+    finally:
+        check.close()
+
+
+def test_readonly_database_does_not_migrate_or_mutate_v0_db(tmp_path):
+    """VlogDatabase(..., read_only=True) opens v0 DB without bumping user_version or dropping indexes."""
+    db_path = tmp_path / "ro_v0.db"
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE file_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT UNIQUE NOT NULL,
+                cam_index INTEGER NOT NULL,
+                date TEXT NOT NULL,
+                file_start_time TEXT NOT NULL,
+                file_end_time TEXT NOT NULL,
+                file_duration REAL DEFAULT 60.0,
+                prescreen_status TEXT DEFAULT 'PENDING',
+                analysis_status TEXT DEFAULT 'PENDING'
+            );
+            CREATE TABLE segments (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT NULL, start_time REAL, end_time REAL, state TEXT);
+            CREATE TABLE render_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, cam_index INTEGER, status TEXT, output_file TEXT, error_msg TEXT);
+            CREATE INDEX idx_segments_file ON segments(file_id);
+            INSERT INTO file_tasks (filepath, cam_index, date, file_start_time, file_end_time)
+            VALUES ('clip.mp4', 0, '20261110', '20261110000000', '20261110000100');
+            PRAGMA user_version = 0;
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    ro_db = VlogDatabase(db_path=db_path, read_only=True)
+    try:
+        assert get_date_cam_groups(ro_db) == [("20261110", 0)]
+        assert get_date_cam_groups(ro_db, dates=[]) == []
+        with pytest.raises(sqlite3.OperationalError):
+            ro_db.conn.execute("DELETE FROM file_tasks")
+    finally:
+        ro_db.close()
+
+    check = sqlite3.connect(str(db_path))
+    try:
+        assert check.execute("PRAGMA user_version").fetchone()[0] == 0
+        indexes = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        assert "idx_segments_file" in indexes
+    finally:
+        check.close()
+
+
+def test_runtime_temp_dir_cleanup_sweeps_runtime_while_preserving_batches(tmp_path, monkeypatch):
+    """Ephemeral files in temp/runtime/ are swept on startup without touching resumable _batch*.mp4."""
+    from src.core import utils
+    monkeypatch.setattr(utils, "TEMP_DIR", tmp_path)
+
+    batch_mp4 = tmp_path / "_batch0_20261110_cam0.mp4"
+    batch_json = tmp_path / "_batch0_20261110_cam0.mp4.json"
+    batch_mp4.write_bytes(b"valid-batch")
+    batch_json.write_text('{"fingerprint": "abc"}', encoding="utf-8")
+
+    rt_dir = utils.runtime_temp_dir(tmp_path)
+    edl = rt_dir / "_edl_batch0_20261110_cam0.ffconcat"
+    pipe_coarse = rt_dir / ".pipe_coarse_clip_1_2.log"
+    pre_audio = rt_dir / ".concat_audio_20261110_cam0_1.m4a"
+    for p in (edl, pipe_coarse, pre_audio):
+        p.write_bytes(b"ephemeral")
+
+    removed = utils.cleanup_temp_artifacts(clean_batches=False)
+    assert removed >= 3
+    assert batch_mp4.exists() and batch_json.exists()
+    assert not edl.exists() and not pipe_coarse.exists() and not pre_audio.exists()
+
+    removed_all = utils.cleanup_temp_artifacts(clean_batches=True)
+    assert removed_all >= 2
+    assert not batch_mp4.exists() and not batch_json.exists()
+
+
+def test_migrate_root_rejects_registered_destination_without_partial_changes(tmp_path):
+    from contextlib import closing
+    with closing(VlogDatabase(tmp_path / "conflict.db")) as db:
+        for location, name in (("old/a", "one"), ("old/b", "two"), ("new/b", "different")):
+            db.add_file_task(str(tmp_path / location / (name + ".mp4")), 0, "20261110",
+                             "20261110000000", "20261110000100", 60)
+        before = list(db.conn.iterdump())
+        with pytest.raises(ValueError, match="机位迁移冲突"):
+            db.migrate_source_root(str(tmp_path / "old"), str(tmp_path / "new"))
+        assert list(db.conn.iterdump()) == before
+
+
+def test_scan_disconnected_mid_directory_preserves_full_chunks(tmp_path, monkeypatch):
+    from contextlib import closing, nullcontext
+    from types import SimpleNamespace
+    from src.stages import scanner
+
+    def entries(interrupt):
+        for i in range(6):
+            name = f"00_2026010101000{i}_2026010101010{i}.mp4"
+            yield SimpleNamespace(name=name, path=str(tmp_path / name), is_file=lambda: True)
+            if interrupt and i == 4:
+                raise OSError("directory disconnected")
+    monkeypatch.setattr(scanner, "SCAN_BATCH_SIZE", 2)
+    monkeypatch.setattr(scanner, "load_config", lambda: {"recovery": {"scanner_freeze_minutes": 0}})
+    with closing(VlogDatabase(tmp_path / "chunks.db")) as db:
+        with monkeypatch.context() as ctx:
+            ctx.setattr(scanner.os, "scandir", lambda _: nullcontext(entries(True)))
+            with pytest.raises(OSError, match="directory disconnected"):
+                scanner.scan_directory(db, str(tmp_path))
+        assert db.conn.execute("SELECT COUNT(*) FROM file_tasks").fetchone()[0] == 4
+        with monkeypatch.context() as ctx:
+            ctx.setattr(scanner.os, "scandir", lambda _: nullcontext(entries(False)))
+            assert scanner.scan_directory(db, str(tmp_path)) == scanner.ScanResult(2, 4, 0)
+
+
+def test_v1_upgrade_persists_interrupted_reanalysis_until_delivery(tmp_path):
+    from contextlib import closing
+    from src.pipeline import filter_failed_groups
+    path = tmp_path / "resume.db"
+    key = ("20261110", 0)
+    with closing(VlogDatabase(path)) as db:
+        db.conn.execute("DROP TABLE pending_reanalysis")
+        db.conn.execute("PRAGMA user_version = 1")
+    with closing(VlogDatabase(path)) as db:
+        db.begin_reanalysis(*key)
+    with closing(VlogDatabase(path)) as db:
+        assert filter_failed_groups(db, [key]) == [key]
+        db.set_render_status(*key, "COMPLETED")
+        assert filter_failed_groups(db, [key]) == [key]
+        db.finish_reanalysis(*key)
+        assert filter_failed_groups(db, [key]) == []

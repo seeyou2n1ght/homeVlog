@@ -191,7 +191,7 @@ def test_detector_unknown_stop_retains_reader_and_blocks_fallback(tmp_path, monk
         assert _winapi.WaitForSingleObject(child._handle,0)==_winapi.WAIT_TIMEOUT
         assert not registry.has_exited(child) and disk.available==0
         assert not hardware.acquire(timeout=0)
-        assert list(tmp_path.glob('.pipe_decode_*.log'))
+        assert list((tmp_path / 'runtime').glob('.pipe_decode_*.log'))
         before=reader_process_state(child.pid,handle=child._handle)
         real_stop(key)
         assert _winapi.WaitForSingleObject(child._handle,5000)==_winapi.WAIT_OBJECT_0

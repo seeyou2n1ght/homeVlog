@@ -72,6 +72,16 @@ def get_recent_dates(num_days: int, base_date: Optional[datetime.date] = None) -
     return dates
 
 
+def _positive_int(value: str) -> int:
+    try:
+        num = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"无效的整数参数: '{value}'") from exc
+    if num < 1:
+        raise argparse.ArgumentTypeError(f"参数必须为 >= 1 的正整数，收到: {value}")
+    return num
+
+
 class FormattedHelpFormatter(argparse.HelpFormatter):
     """优化后的命令行帮助格式化器，具备更清晰的列宽和排版。"""
     def __init__(self, prog):
@@ -89,33 +99,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # 1. 目标范围过滤
     group_target = parser.add_argument_group("🎯 目标范围过滤 (Target Selection)")
-    group_target.add_argument(
+    date_group = group_target.add_mutually_exclusive_group()
+    date_group.add_argument(
         "--date",
         type=str,
         default=None,
         metavar="YYYYMMDD",
-        help="指定处理单个日期 (支持 YYYYMMDD 或 YYYY-MM-DD)",
+        help="指定处理或查看单个日期 (支持 YYYYMMDD 或 YYYY-MM-DD)",
     )
-    group_target.add_argument(
+    date_group.add_argument(
         "--date-range",
         type=str,
         default=None,
         metavar="START..END",
-        help="指定处理日期范围 (例如: 20260320..20260324)",
+        help="指定处理或查看日期范围 (例如: 20260320..20260324)",
     )
-    group_target.add_argument(
+    date_group.add_argument(
         "--days",
-        type=int,
+        type=_positive_int,
         default=None,
         metavar="N",
-        help="处理最近 N 天的素材 (例如: --days 3)",
+        help="处理或查看最近 N 天的素材 (N >= 1，例如: --days 7)",
     )
     group_target.add_argument(
         "--cam",
-        type=int,
+        type=str,
         default=None,
-        metavar="INDEX",
-        help="指定监控机位逻辑编号 (未指定时处理该日期下所有机位)",
+        metavar="CAM",
+        help="指定监控机位 (支持逻辑编号如 0/1、配置别名如 baby_room，或 MAC 地址)",
+    )
+    group_target.add_argument(
+        "--failed",
+        action="store_true",
+        help="仅筛选或重跑存在失败记录的日期机位组 (渲染 FAILED 或含失败切片)",
     )
     group_target.add_argument(
         "--input-dir",
@@ -149,7 +165,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     group_pipeline.add_argument(
         "--dry-run",
         action="store_true",
-        help="规划预览模式：仅统计待处理素材与阶段计划，不启动实际转码",
+        help="只读规划预览模式：基于当前任务库展示每个日期机位的计划动作，不写入数据库也不转码",
     )
     group_pipeline.add_argument(
         "--skip-corrupt",
@@ -162,7 +178,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     group_diag.add_argument(
         "--status",
         action="store_true",
-        help="展示数据库内各日期/机位的归档处理进度总览表",
+        help="展示数据库内归档处理进度总览 (默认展示失败、待处理及最近 14 天；配合 --all 查看全量)",
+    )
+    group_diag.add_argument(
+        "--all",
+        action="store_true",
+        dest="show_all",
+        help="配合 --status 展开全部历史归档记录（不折叠 14 天以前已完成日期）",
     )
     group_diag.add_argument(
         "--scan",
@@ -173,6 +195,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--doctor",
         action="store_true",
         help="执行系统与硬件环境体检 (FFmpeg硬件编解码/CUDA/显存/NAS延迟/模型权重)",
+    )
+    group_diag.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以机器可读 JSON 格式输出（适用于 --status、--doctor、--dry-run）",
     )
 
     # 4. 维护与缓存重置
@@ -186,6 +214,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--reanalyze",
         action="store_true",
         help="重置指定日期/机位的分析缓存并重新精析；若该日已交付，须同时传 --force-render",
+    )
+    group_maint.add_argument(
+        "--exclude",
+        type=str,
+        default=None,
+        metavar="FILEPATH",
+        help="将指定异常/损坏原片标记为 SKIPPED_EXCLUDED，避免阻断全日交付",
+    )
+    group_maint.add_argument(
+        "--exclude-reason",
+        type=str,
+        default="MANUAL_EXCLUDED",
+        metavar="REASON",
+        help="配合 --exclude 记录排除原因（默认 MANUAL_EXCLUDED）",
+    )
+    group_maint.add_argument(
+        "--migrate-root",
+        nargs=2,
+        default=None,
+        metavar=("OLD_PREFIX", "NEW_PREFIX"),
+        help="批量迁移任务库中的源目录路径前缀（如 NAS 更换 IP 或盘符）",
     )
 
     # 5. 终端交互与系统配置
@@ -220,6 +269,70 @@ def resolve_cli_dates(args: argparse.Namespace) -> list[str]:
         dates.append(normalize_date_string(args.date))
     elif getattr(args, "date_range", None):
         dates.extend(parse_date_range(args.date_range))
-    elif getattr(args, "days", None):
-        dates.extend(get_recent_dates(args.days))
+    elif getattr(args, "days", None) is not None:
+        days = int(args.days)
+        if days < 1:
+            raise ValueError(f"--days 必须为 >= 1 的正整数，收到: {days}")
+        dates.extend(get_recent_dates(days))
     return sorted(list(set(dates)))
+
+
+def resolve_cli_camera(cam_spec: str | int | None, db=None, config: dict | None = None) -> int | None:
+    """Resolve --cam accepting integer index, camera alias (e.g. baby_room), or MAC/suffix.
+
+    Non-numeric camera specs are resolved strictly against `db.camera_registry` so an
+    unregistered alias in settings.yaml can never alias onto a different camera's index.
+    """
+    if cam_spec is None:
+        return None
+    if isinstance(cam_spec, int):
+        return cam_spec
+    text = str(cam_spec).strip()
+    if not text:
+        raise ValueError("机位标识不能为空")
+    if text.isdigit():
+        return int(text)
+
+    token = text.casefold()
+    cfg_cameras = (config or {}).get("cameras", {}) or {}
+    mac_candidates = {
+        str(mac).strip().casefold()
+        for mac, settings in cfg_cameras.items()
+        if isinstance(settings, dict) and token in {
+            str(settings.get("alias", "")).strip().casefold(),
+            str(settings.get("profile", "")).strip().casefold(),
+        }
+    }
+    if db is not None and not db.is_closed:
+        rows = db.conn.execute("SELECT camera_id, cam_index FROM camera_registry ORDER BY cam_index")
+        matched_indices = []
+        for row in rows:
+            identity = str(row["camera_id"]).casefold()
+            mac, _, _channel = identity.rpartition(":channel")
+            if mac_candidates:
+                matches = mac in mac_candidates
+            else:
+                matches = token in (mac, identity) or (
+                    re.fullmatch(r"[a-f0-9]{4,12}", token) and
+                    re.fullmatch(r"[a-f0-9]{12}", mac) and mac.endswith(token)
+                )
+            if matches:
+                matched_indices.append(int(row["cam_index"]))
+        if len(matched_indices) == 1:
+            return matched_indices[0]
+        if len(matched_indices) > 1:
+            raise ValueError(f"机位标识 '{cam_spec}' 匹配到多个机位编号 {matched_indices}，请指定唯一机位")
+
+    if mac_candidates:
+        raise ValueError(
+            f"机位 '{cam_spec}' 已在配置中定义，但在当前任务库 camera_registry 中尚未登记；"
+            "请先运行 `uv run python main.py --scan` 登记该机位，或直接指定数字机位编号"
+        )
+
+    known = [
+        f"{cfg.get('alias') or mac}({mac})"
+        for mac, cfg in cfg_cameras.items()
+        if isinstance(cfg, dict)
+    ]
+    hint = f"（已配置机位: {', '.join(known)}）" if known else ""
+    raise ValueError(f"无法识别的机位标识: '{cam_spec}'{hint}")

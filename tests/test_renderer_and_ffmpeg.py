@@ -15,6 +15,54 @@ from unittest.mock import patch
 import pytest
 
 
+@pytest.mark.parametrize("state,simple,start,end,display,silent", [
+    ("DYNAMIC", True, 0, 6, 6, 2), ("DYNAMIC", False, 1, 5, 4, 1),
+    ("DYNAMIC", True, 0, 1, 1, 1), ("PRESENCE", False, 0, 6, 1.5, 0.5),
+])
+def test_delayed_audio_stays_on_source_clock(state, simple, start, end, display, silent):
+    import numpy as np
+    from src.stages.timeline import TimelineSegment, build_concat_filter
+
+    segment = TimelineSegment("source", 0, start, end, state, end - start)
+    graph = build_concat_filter([segment], [{"filepath": "source", "has_audio": True}],
+                                output_width=64, output_height=64, simple_dynamic=simple,
+                                audio_fade_duration_s=0, config={"segment": {"adaptive_stationary_speed": False}})
+    source = "color=s=64x64:r=20:d=6[out0];sine=r=48000:d=4,asetpts=PTS+2/TB[out1]"
+    samples = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-filter_complex", graph + ";[v]nullsink",
+        "-map", "[a]", "-f", "s16le", "-"], timeout=15)
+    pcm = np.frombuffer(samples, dtype="<i2")
+    assert len(pcm) == round(48000 * display)
+    # atempo uses overlapping windows at the transition to sound.
+    assert not np.any(pcm[:round(48000 * (silent - 0.08))])
+    if silent < display:
+        assert np.max(np.abs(pcm[round(48000 * (silent + 0.08)):round(48000 * (silent + 0.16))])) > 1000
+    else:
+        assert not np.any(pcm)
+
+
+def test_burned_timecode_matches_srt_at_nonzero_trim(tmp_path):
+    from src.stages.timeline import TimelineSegment, build_concat_filter, generate_timecode_subtitles
+
+    segment = TimelineSegment("source", 0, 2, 4, "DYNAMIC", 2)
+    rows = [{"filepath": "source", "file_start_time": "20261105235959", "has_audio": False}]
+    graph = build_concat_filter([segment], rows, output_width=400, output_height=100,
+                                simple_dynamic=True, timecode_osd=True, config={})
+    stamp = generate_timecode_subtitles([segment], rows=rows, config={}).splitlines()[2]
+    assert stamp == "2026-11-06 00:00:01"
+    (tmp_path / "stamp.txt").write_text(stamp, encoding="utf-8")
+    font = r"fontfile='C\:/Windows/Fonts/arial.ttf':" if Path("C:/Windows/Fonts/arial.ttf").is_file() else ""
+    literal = (f"drawtext={font}textfile=stamp.txt:x=w-tw-30:y=30:fontsize=24:fontcolor=white:"
+               "box=1:boxcolor=black@0.5:boxborderw=5")
+    source = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=400x100:r=20:d=4"]
+    first = ["-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
+    expected = subprocess.check_output(source + ["-vf", literal] + first, cwd=tmp_path, timeout=15)
+    actual = subprocess.check_output(source + ["-filter_complex", graph + ";[a]aformat=sample_fmts=s16,anullsink", "-map", "[v]"]
+                                     + first, cwd=tmp_path, timeout=15)
+    assert max(expected) > 200
+    assert actual == expected
+
+
 @pytest.mark.parametrize("failure", [None, "corrupt", "missing_pts", "seek", "decode"])
 def test_checkpoint_timings_preserve_validation_failures(monkeypatch, failure):
     from fractions import Fraction
@@ -193,7 +241,8 @@ def test_batch_inspection_uses_real_cache_decision_without_encoding(tmp_path, mo
     monkeypatch.setattr(render_cache, "reusable", lambda *args, **kwargs: cache_hit)
     monkeypatch.setattr(renderer.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("Inspection launched encoder"))
     segment = timeline.TimelineSegment(str(tmp_path / "source.mp4"), 0, 0, 120, "STATIC", 120)
-    descriptor = tmp_path / "_edl_batch0_20261012_cam0.ffconcat"
+    descriptor = tmp_path / "runtime" / "_edl_batch0_20261012_cam0.ffconcat"
+    descriptor.parent.mkdir(parents=True, exist_ok=True)
     descriptor.write_text("preserve an existing task descriptor", encoding="utf-8")
     reports = []
     cfg = {"render": {"virtual_concat_enabled": True}}
@@ -252,7 +301,7 @@ def test_virtual_batch_unconfirmed_stop_preserves_inputs_and_never_falls_back(tm
     assert len(calls)==1
     assert source.read_bytes()==b'original preserved'
     assert staged.read_bytes()==b'staged reader input'
-    assert (tmp_path/'_edl_batch0_20260901_cam0.ffconcat').exists()
+    assert (tmp_path / 'runtime' / '_edl_batch0_20260901_cam0.ffconcat').exists()
 
 from src.stages.renderer import (
     FFmpegProcessRegistry,
@@ -1865,7 +1914,7 @@ def local_batch_lifecycle(tmp_path, monkeypatch, request):
     disk, hardware = Budget(3), Hardware(1)
     state = SimpleNamespace(mode='timeout', fail_stop=False, output=tmp_path/'batch.mp4')
     temporary = tmp_path/'batch.tmp.mp4'
-    script = tmp_path/'_fc_batch0_20261014_cam0.txt'
+    script = tmp_path / 'runtime' / '_fc_batch0_20261014_cam0.txt'
     monkeypatch.setattr(renderer, 'TEMP_DIR', tmp_path)
     monkeypatch.setattr(renderer, 'time', Clock())
     monkeypatch.setattr(scheduler, 'get_disk_semaphore', lambda: disk)
@@ -1951,6 +2000,23 @@ def local_batch_lifecycle(tmp_path, monkeypatch, request):
             registry.deregister(key)
         request.node.user_properties.append(('local_batch_kernel_evidence',
                                              json.dumps(observations, sort_keys=True)))
+
+
+def test_batch_render_changed_identity_preserves_previous_output(local_batch_lifecycle, monkeypatch):
+    from src.hardware import render_cache
+
+    w = local_batch_lifecycle
+    w.state.mode = 'success'
+    w.state.output.write_bytes(b'previous accepted batch')
+    identities = iter(('before', 'after'))
+    monkeypatch.setattr(render_cache, 'render_fingerprint', lambda *args, **kwargs: next(identities))
+    monkeypatch.setattr(render_cache, 'valid_video', lambda *args, **kwargs: True)
+
+    with pytest.raises(RuntimeError, match='Input identity changed during batch'):
+        w.run()
+
+    assert w.state.output.read_bytes() == b'previous accepted batch'
+    assert not w.temporary.exists()
 
 
 @pytest.mark.parametrize('failure', ['timeout', 'exception'])
@@ -2080,7 +2146,7 @@ def native_startup_failure(tmp_path, monkeypatch, request):
     monkeypatch.setattr(render_cache, 'render_fingerprint', lambda *args, **kwargs: 'startup-controlled')
     output = tmp_path/'batch.mp4'
     temporary = tmp_path/'batch.tmp.mp4'
-    script = tmp_path/'_fc_batch0_20261015_cam0.txt'
+    script = tmp_path / 'runtime' / '_fc_batch0_20261015_cam0.txt'
 
     def make_lease(resource, inputs=1):
         lease = scheduler.VideoLease(resource, inputs)
@@ -2509,7 +2575,7 @@ def test_grouped_audio_dispatch_preserves_graph_lease_and_failure_contract(tmp_p
     def acquire(lease, **kwargs):
         calls.append("admission")
         assert lease.inputs == (2 if mode == "success" else 1)
-        graph = (tmp_path / "_fc_batch0_20260328_cam0.txt").read_text()
+        graph = (tmp_path / "runtime" / "_fc_batch0_20260328_cam0.txt").read_text()
         assert graph == ("video;audio" if mode == "success" else "original")
         return False
 
@@ -2955,7 +3021,7 @@ def test_stage_once_pinning_and_lru_eviction(tmp_path, monkeypatch):
     from src.stages import renderer
 
     monkeypatch.setattr(renderer, "TEMP_DIR", tmp_path / "stage_root")
-    monkeypatch.setattr(renderer, "STAGING_MAX_CACHE_BYTES", 150)
+    monkeypatch.setattr(renderer, "STAGING_MAX_CACHE_BYTES", 160)
 
     s1 = tmp_path / "clip1.mp4"
     s2 = tmp_path / "clip2.mp4"
@@ -2987,6 +3053,135 @@ def test_stage_once_pinning_and_lru_eviction(tmp_path, monkeypatch):
     assert not p2.exists()
     assert renderer.release_staged_source(p3, unlink_if_unpinned=True)
     assert not p3.exists()
+
+
+def test_staging_hit_replacement_and_inflight_budget(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from src.stages import renderer
+
+    monkeypatch.setattr(renderer, "TEMP_DIR", tmp_path / "cache")
+    monkeypatch.setattr(renderer, "STAGING_MAX_CACHE_BYTES", 96)
+    a, b = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    a.write_bytes(b"A" * 96)
+    b.write_bytes(b"B" * 96)
+    copying, resume = Event(), Event()
+    copy = renderer.shutil.copyfile
+
+    def slow_copy(source, destination):
+        copying.set()
+        assert resume.wait(5)
+        return copy(source, destination)
+
+    with monkeypatch.context() as patcher, ThreadPoolExecutor(1) as pool:
+        patcher.setattr(renderer.shutil, "copyfile", slow_copy)
+        pending = pool.submit(renderer._stage_source_for_render, a, pin=True)
+        try:
+            assert copying.wait(5)
+            assert renderer._stage_source_for_render(b) is None
+        finally:
+            resume.set()
+        first = pending.result()
+    assert first is not None
+    assert renderer._stage_source_for_render(b) is None
+    renderer.release_staged_source(first)
+    with patch.object(renderer.shutil, "copyfile", side_effect=AssertionError("copied a cache hit")):
+        assert renderer._stage_source_for_render(a) == first
+    stamp = a.stat()
+    a.write_bytes(b"C" * 96)
+    import os
+    os.utime(a, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+    assert renderer.get_staged_source(a) is None
+    assert renderer._stage_source_for_render(a).read_bytes() == a.read_bytes()
+    assert not renderer.release_staged_source(a, unlink_if_unpinned=True)
+    assert a.is_file()
+
+
+def test_audio_abort_cancels_io_admission_without_spawning_decoder(tmp_path, monkeypatch):
+    import threading
+    from src.hardware.scheduler import FileBudget
+    from src.hardware import ffmpeg
+    from src.stages import renderer
+
+    budget = FileBudget(1)
+    assert budget.acquire()
+    waiting = threading.Event()
+    original = budget.acquire
+
+    def observe(**options):
+        waiting.set()
+        return original(**options)
+
+    monkeypatch.setattr(budget, "acquire", observe)
+    monkeypatch.setattr("src.hardware.scheduler.get_disk_semaphore", lambda: budget)
+    encoder = renderer.StreamingAudioConcatEncoder(tmp_path / "temp.m4a")
+    monkeypatch.setattr(renderer, "_probe_batch_duration", lambda path: 1)
+    started = []
+    start = ffmpeg.FFmpegProcessRegistry.start
+
+    def observe_start(key, cmd, **kwargs):
+        started.append(key)
+        return start(key, cmd, **kwargs)
+
+    monkeypatch.setattr(ffmpeg.FFmpegProcessRegistry, "start", observe_start)
+    encoder.start()
+    encoder.submit(0, tmp_path / "batch.mp4")
+    try:
+        assert waiting.wait(5)
+        encoder.abort()
+        assert not encoder._worker_thread.is_alive()
+        assert len(started) == 1 and started[0].startswith("concat_audio_preenc:")
+        assert budget.available == 0 and not budget.waiters
+        assert not encoder.output_path.exists()
+    finally:
+        budget.release()
+        encoder.abort()
+
+
+def test_audio_abort_retains_track_until_worker_exits(tmp_path):
+    import threading
+    from src.hardware.ffmpeg import FFmpegProcessRegistry, MediaTerminationUnconfirmed
+    from src.stages.renderer import StreamingAudioConcatEncoder
+
+    path = tmp_path / "partial.m4a"
+    encoder = StreamingAudioConcatEncoder(path)
+    path.write_bytes(b"retained")
+    stop = threading.Event()
+    thread = threading.Thread(target=stop.wait)
+    encoder._worker_thread = thread
+    thread.start()
+    try:
+        with patch.object(thread, "join"):
+            with pytest.raises(MediaTerminationUnconfirmed):
+                encoder.abort()
+        with pytest.raises(MediaTerminationUnconfirmed):
+            FFmpegProcessRegistry.require_cleanups()
+        assert path.is_file()
+    finally:
+        stop.set()
+        thread.join(5)
+        FFmpegProcessRegistry.reset_interrupted()
+    encoder.abort()
+    assert not path.exists()
+
+
+def test_blocked_audio_prefix_changes_only_eligible_queue_order(tmp_path):
+    from src.hardware.scheduler import DualEndedBatchQueue
+    from src.stages.renderer import StreamingAudioConcatEncoder
+
+    encoder = StreamingAudioConcatEncoder(tmp_path / "audio.m4a")
+    queue = DualEndedBatchQueue()
+    for idx in range(1, 4):
+        encoder.submit(idx, tmp_path / f"{idx}.mp4")
+    assert encoder.blocked_batch() is None
+    encoder.submit(4, tmp_path / "4.mp4")
+    assert encoder.blocked_batch() == 0
+    queue.put(0, ["prefix"], 10)
+    queue.put(5, ["heavy"], 100)
+    assert queue.pop_heaviest(preferred_batch=encoder.blocked_batch()).b_idx == 0
+    assert queue.pop_heaviest(preferred_batch=encoder.blocked_batch()).b_idx == 5
+    encoder.submit(0, tmp_path / "0.mp4")
+    assert encoder.blocked_batch() is None
 
 
 def test_streaming_audio_preencoder_and_concat_fast_remux_and_fallback(tmp_path):

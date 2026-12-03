@@ -18,6 +18,7 @@ class PipelineTask:
     has_audio: int = 0
     prescreen_status: str = "PENDING"
     prescreen_result: str = ""
+    processing_fingerprint: str | None = None
     analysis_status: str = "PENDING"
     segments: list = field(default_factory=list)
     id: int | None = None
@@ -51,6 +52,7 @@ class PipelineTask:
             has_audio=int(data.get("has_audio") or 0),
             prescreen_status=str(data.get("prescreen_status", "PENDING")),
             prescreen_result=str(data.get("prescreen_result") or ""),
+            processing_fingerprint=data.get("processing_fingerprint"),
             analysis_status=str(data.get("analysis_status", "PENDING")),
             segments=list(data.get("segments") or []),
             id=data.get("id"),

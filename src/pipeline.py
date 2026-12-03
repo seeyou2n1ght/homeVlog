@@ -19,12 +19,13 @@ from src.ui import (
     print_startup_banner,
     print_summary_card,
 )
-from src.core.database import VlogDatabase
+from src.core.database import is_skipped_source, pending_reanalysis_groups, VlogDatabase
 from src.stages.scanner import scan_directory, get_date_cam_groups, ScanResult
 from src.stages.prescreen import prescreen_file
 from src.stages.detector import MotionDetector, detect_audio_activity
 from src.stages.renderer import RenderInterrupted, build_batch_render, concat_output_files
 from src.hardware.ffmpeg import MediaTerminationUnconfirmed
+from src.core.identity import AnalysisInputChanged, verify_analysis_inputs
 from src.stages.companion import (
     dump_perf as _dump_perf,
     build_headline as _build_headline,
@@ -162,6 +163,7 @@ class StreamingOrchestrator:
         render_enabled: bool = True,
         dashboard_enabled: bool = True,
         cam_name: str | None = None,
+        batch_progress: str | None = None,
     ):
         # Admission precedes scheduler/UI construction and cancellation reset.
         FFmpegProcessRegistry.reset_interrupted()
@@ -169,6 +171,7 @@ class StreamingOrchestrator:
         self.date = date
         self.cam_index = cam_index
         self.cam_name = cam_name
+        self.batch_progress = batch_progress
         self.config = config
         self.render_enabled = render_enabled
 
@@ -180,10 +183,6 @@ class StreamingOrchestrator:
         # 队列定义
         self.prescreen_queue = queue.Queue()
         self.analysis_queue = AnalysisQueue()
-        pipe_cfg = config.get("pipeline", {})
-        render_cfg = config.get("render", {})
-        if pipe_cfg.get("cost_priority", True) and render_cfg.get("batch_max_files", 1) == 1:
-            self.analysis_queue.cost_priority = True
         self.render_batch_queue = RenderMessageQueue()
 
         # 配置提取
@@ -210,7 +209,7 @@ class StreamingOrchestrator:
         render_io_budget = max(1, (io_limit - reserved_analysis - reserved_prescreen) // render_workers)
         requested_batch = int(render_cfg.get("batch_max_files", 4))
         self.batch_max_files = max(1, min(requested_batch, render_io_budget))
-        self.analysis_queue.cost_priority = self.batch_max_files == 1
+        self.analysis_queue.cost_priority = self.batch_max_files == 1 and pipe_cfg.get("cost_priority", True)
         if self.batch_max_files < requested_batch:
             logger.warning(
                 "batch_max_files reduced from %d to %d to reserve %d I/O slots for analysis",
@@ -229,6 +228,7 @@ class StreamingOrchestrator:
         self._storage_unavailable_failure: str | None = None
         self.render_finished_event = threading.Event()
         self.batch_paths = []
+        self.rendered_batch_by_file: dict[str, int] = {}
         self.preencoded_audio_path: Path | None = None
         self.preencoded_audio_durations: list[float] | None = None
         self.batch_lock = threading.Lock()
@@ -388,6 +388,35 @@ class StreamingOrchestrator:
                 self._prescreen_results_condition.wait(timeout=0.1)
             return self._prescreen_results[prev_fp] == "SUSPICIOUS"
 
+    def _dispatch_cached_task(self, task, *, verified_late=False):
+        status = task["prescreen_status"]
+        if verified_late and self.dashboard is not None:
+            self.dashboard.update_prescreen(completed=self.dashboard.prescreen_done + 1)
+            if status == "SUSPICIOUS":
+                done = task["analysis_status"] != "PENDING"
+                if task["analysis_status"] in ("ANALYZED", "COMPLETED"):
+                    self.dashboard.analysis_cached += 1
+                self.dashboard.update_analysis(completed=self.dashboard.analysis_done + int(done),
+                                               total=self.dashboard.analysis_total + 1)
+        if status == "SUSPICIOUS" and task["analysis_status"] == "PENDING":
+            self._queue_analysis_task(task)
+        else:
+            if status == "SUSPICIOUS":
+                status = task["analysis_status"]
+            elif status not in ("STATIC", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT"):
+                status = "FAILED"
+            self.render_batch_queue.put({"filepath": task["filepath"], "status": status})
+
+    @staticmethod
+    def _cached_prior(task):
+        # Null means both predecessor states produced the same prescreen decision.
+        # Older rows lack this field and have a different processing fingerprint.
+        try:
+            details = json.loads(task.get("prescreen_result") or "{}")
+        except (ValueError, TypeError):
+            return "unknown"
+        return details.get("prior_active", "unknown") if isinstance(details, dict) else "unknown"
+
     def _prescreen_worker(self, gpu: str = "qsv", worker_id: str = ""):
         """预筛 Worker：将扫描到的文件进行快速筛选。"""
         worker_name = worker_id or f"pre_{gpu}"
@@ -402,15 +431,39 @@ class StreamingOrchestrator:
             t0 = time.monotonic()
 
             try:
+                if task.get("prescreen_status") in ("STATIC", "SUSPICIOUS"):
+                    prior = self._await_prior_prescreen(filepath)
+                    if self._cached_prior(task) == prior:
+                        with self._prescreen_results_condition:
+                            self._prescreen_results[filepath] = task["prescreen_status"]
+                            self._prescreen_results_condition.notify_all()
+                        self._dispatch_cached_task(task, verified_late=True)
+                        continue
+                    self.db.reset_source_analysis(filepath)
+                    task = PipelineTask.from_dict(self.db.get_file_task(filepath))
+                    duration = float(task.get("file_duration") or 0)
+
+                from src.core.identity import processing_fingerprint
+                try:
+                    source_before = processing_fingerprint(filepath, self.config)
+                except FileNotFoundError:
+                    # Let prescreen classify a missing source through its normal failure path.
+                    source_before = None
                 prev_fp = self._prev_task_map.get(filepath)
                 with self._prescreen_results_lock:
                     prior_known = prev_fp is None or prev_fp in self._prescreen_results
                     is_prior_active = self._prescreen_results.get(prev_fp) == "SUSPICIOUS"
+                used_prior = is_prior_active if prior_known else None
+
+                def resolve_prior():
+                    nonlocal used_prior
+                    used_prior = self._await_prior_prescreen(filepath)
+                    return used_prior
+
                 res = prescreen_file(
                     filepath, duration, self.config, gpu=gpu,
                     is_prior_active=is_prior_active,
-                    prior_active_resolver=(None if prior_known else
-                                           lambda: self._await_prior_prescreen(filepath)),
+                    prior_active_resolver=None if prior_known else resolve_prior,
                     resolve_prior_only_on_status_diff=True,
                 )
                 if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
@@ -454,9 +507,14 @@ class StreamingOrchestrator:
                 prescreen_has_audio = res.get("has_audio")
                 if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
                     continue
-                from src.core.identity import processing_fingerprint
-                fingerprint = (processing_fingerprint(filepath, self.config)
-                               if res["status"] in ("STATIC", "SUSPICIOUS") else None)
+                fingerprint = None
+                if res["status"] in ("STATIC", "SUSPICIOUS"):
+                    if processing_fingerprint(filepath, self.config) != source_before:
+                        raise RuntimeError(f"Source or configuration changed during prescreen: {Path(filepath).name}")
+                    fingerprint = source_before
+                    details = json.loads(result_json or "{}")
+                    details["prior_active"] = used_prior
+                    result_json = json.dumps(details)
                 self.db.set_prescreen_result(filepath, res["status"], result_json,
                                              has_audio=prescreen_has_audio, error_msg=res.get("error"),
                                              fingerprint=fingerprint)
@@ -491,8 +549,9 @@ class StreamingOrchestrator:
                 )
 
                 if res["status"] == "SUSPICIOUS":
-                    res_json = res.get("result_json") or ""
+                    res_json = result_json
                     task["prescreen_result"] = res_json
+                    task["processing_fingerprint"] = fingerprint
                     if "keyframes_audio_gate" in res_json:
                         task["is_audio_gated_static"] = True
                         try:
@@ -602,6 +661,13 @@ class StreamingOrchestrator:
                 speed_str=f"正在分析 {dur_label}".strip(),
             )
 
+        from src.core.identity import processing_fingerprint
+        input_fingerprint = task.get("processing_fingerprint") or processing_fingerprint(filepath, self.config)
+
+        def verify_input():
+            if processing_fingerprint(filepath, self.config) != input_fingerprint:
+                raise RuntimeError(f"Source or analysis configuration changed during processing: {Path(filepath).name}")
+
         # Check for visually static files with audio events (Fast Path)
         is_audio_gated = bool(task.get("is_audio_gated_static", False))
         audio_events = task.get("audio_events")
@@ -646,9 +712,8 @@ class StreamingOrchestrator:
                 post_roll=min(float(seg_cfg.get("post_roll", 1.5)), 0.6),
                 gap_tolerance=min(float(seg_cfg.get("gap_tolerance", 1.5)), 1.0),
             )
-            from src.core.identity import processing_fingerprint
-            self.db.set_analysis_result(filepath, "ANALYZED", segments,
-                                        fingerprint=processing_fingerprint(filepath, self.config))
+            verify_input()
+            self.db.set_analysis_result(filepath, "ANALYZED", segments, fingerprint=input_fingerprint)
             t_ana_done = time.monotonic()
             perf.add(
                 PerfRecord(
@@ -705,9 +770,10 @@ class StreamingOrchestrator:
                 filepath, pin=True, stage_label="analysis_stage"
             )
         analysis_succeeded = False
+        reader_confirmed = True
         try:
             labels, yolo_buffer = detector.analyze(
-                filepath,
+                str(staged_for_analysis) if staged_for_analysis is not None else filepath,
                 start_offset=file_start_offset,
                 file_duration=float(task.get("file_duration") or 0.0),
                 has_audio=task.get("has_audio"),
@@ -715,17 +781,21 @@ class StreamingOrchestrator:
                 declared_duration=previous_extent.get("declared_duration_s"),
             )
             analysis_succeeded = bool(labels)
+        except MediaTerminationUnconfirmed:
+            reader_confirmed = False
+            raise
         finally:
             if staged_for_analysis is not None:
                 from src.stages.renderer import release_staged_source
                 release_staged_source(
                     staged_for_analysis,
-                    unlink_if_unpinned=(not self.render_enabled or not analysis_succeeded),
+                    unlink_if_unpinned=reader_confirmed and (not self.render_enabled or not analysis_succeeded),
                 )
         if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
             return
         
-        gpu = getattr(detector, "decode_gpu", gpu)
+        verify_input()
+        gpu = getattr(detector, "last_leased_device", None) or getattr(detector, "decode_gpu", gpu)
         if hasattr(detector, 'has_audio_detected'):
             final_has_audio = max(int(task.get("has_audio") or 0), int(detector.has_audio_detected or 0))
             self.db.set_file_metadata(filepath, final_has_audio, getattr(detector, "file_duration_detected", None),
@@ -747,9 +817,8 @@ class StreamingOrchestrator:
                     )
                     yolo_after = len(segments)
 
-                    from src.core.identity import processing_fingerprint
-                    self.db.set_analysis_result(filepath, "ANALYZED", segments,
-                                                fingerprint=processing_fingerprint(filepath, self.config))
+                    verify_input()
+                    self.db.set_analysis_result(filepath, "ANALYZED", segments, fingerprint=input_fingerprint)
 
                     t_ana_done = time.monotonic()
                     dur_total = round(t_ana_done - t0, 3)
@@ -1205,8 +1274,9 @@ class StreamingOrchestrator:
         pending_files: list[str] = []
         batch_idx = 0
         dispatched_batch_ids: list[int] = []
-        if not immediate_file_batches:
-            time.sleep(max(0, self.render_delay))
+        if not immediate_file_batches and self.abort_event.wait(max(0, self.render_delay)):
+            self.render_finished_event.set()
+            return
         heavy_queue = DualEndedBatchQueue()
         light_queue = queue.Queue()
         nv_retry_queue = queue.Queue()
@@ -1281,7 +1351,8 @@ class StreamingOrchestrator:
                         try:
                             item = nv_retry_queue.get_nowait()
                         except queue.Empty:
-                            item = heavy_queue.pop_heaviest(timeout=0.5)
+                            preferred = audio_preencoder.blocked_batch() if audio_preencoder else None
+                            item = heavy_queue.pop_heaviest(timeout=0.5, preferred_batch=preferred)
                         if item is None:
                             try:
                                 item = light_queue.get(timeout=0.5)
@@ -1419,17 +1490,13 @@ class StreamingOrchestrator:
                         with self.batch_lock:
                             self._active_qsv_renders += 1
                     try:
-                        all_rows = []
-                        try:
-                            if self.abort_event.is_set() or getattr(self.db, "is_closed", False):
-                                break
-                            all_rows = self.db.get_all_file_tasks_for_date(
-                                self.date, self.cam_index, filepaths=files_to_batch,
-                            )
-                        except Exception as e:
-                            if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
-                                break
-                            logger.warning("DB query failed for batch %d: %s", b_idx, e)
+                        if self.abort_event.is_set():
+                            break
+                        all_rows = self.db.get_all_file_tasks_for_date(
+                            self.date, self.cam_index, filepaths=files_to_batch,
+                        )
+                        if {row["filepath"] for row in all_rows} != set(files_to_batch):
+                            raise RuntimeError("Incomplete database rows for dispatched batch")
                         from src.stages.timeline import build_timeline_from_rows
                         # Streaming batches must use a stable per-file timeline;
                         # cross-file presence depends on analysis results that may
@@ -1566,6 +1633,7 @@ class StreamingOrchestrator:
                                     nv_batch_durations.append(r_dur)
                             with self.batch_lock:
                                 self.batch_paths.append((b_idx, Path(res_path)))
+                                self.rendered_batch_by_file.update((seg.filepath, b_idx) for seg in batch_segs)
                             if audio_preencoder is not None:
                                 audio_preencoder.submit(b_idx, Path(res_path))
                             get_perf().add(
@@ -1648,6 +1716,13 @@ class StreamingOrchestrator:
                                 self.observation.batch(b_idx, "failed")
                             if self.dashboard is not None:
                                 self.dashboard.render_batch_finished(len(files_to_batch))
+                    except AnalysisInputChanged as exc:
+                        self.db.reset_source_analysis(exc.filepath)
+                        self._add_error(f"render batch {b_idx}: {exc}")
+                        with self.batch_lock:
+                            terminal_batch_ids.add(b_idx)
+                        if self.observation:
+                            self.observation.batch(b_idx, "failed")
                     except MediaTerminationUnconfirmed as exc:
                         self._stop_for_unconfirmed_media(f"render batch {b_idx}", exc)
                         logger.error("Render cleanup unconfirmed; stopping without retries and preserving completed batches: %s", exc)
@@ -1696,7 +1771,7 @@ class StreamingOrchestrator:
                             nv_retry_queue.put((b_idx, files_to_batch))
                             continue
 
-                        self._add_error(f"render batch {b_idx} failed on {gpu}")
+                        self._add_error(f"render batch {b_idx} failed on {gpu}: {type(exc).__name__}: {exc}")
                         with self.batch_lock:
                             terminal_batch_ids.add(b_idx)
                         if self.observation:
@@ -1758,8 +1833,10 @@ class StreamingOrchestrator:
         if immediate_file_batches and len(ordered_files) >= 2:
             from src.stages.renderer import StreamingAudioConcatEncoder
             from src.core.utils import TEMP_DIR
+            runtime_dir = TEMP_DIR / "runtime"
+            runtime_dir.mkdir(parents=True, exist_ok=True)
             audio_preencoder = StreamingAudioConcatEncoder(
-                TEMP_DIR / f".concat_audio_{self.date}_cam{self.cam_index}_{id(self)}.m4a",
+                runtime_dir / f".concat_audio_{self.date}_cam{self.cam_index}_{id(self)}.m4a",
                 audio_cfg=audio_cfg,
             )
             audio_preencoder.start()
@@ -1888,6 +1965,9 @@ class StreamingOrchestrator:
             if prefetch_thread is not None:
                 self._prefetch_queue.put(None)
                 prefetch_thread.join(timeout=5.0)
+                if prefetch_thread.is_alive():
+                    FFmpegProcessRegistry.defer_worker(prefetch_thread)
+                    self._stop_for_unconfirmed_media("render prefetch", MediaTerminationUnconfirmed("Prefetch thread still active"))
 
             for _ in render_threads:
                 light_queue.put(None)
@@ -1933,14 +2013,28 @@ class StreamingOrchestrator:
     def run(self):
         raw_tasks = self.db.get_all_file_tasks_for_date(self.date, self.cam_index)
         all_tasks = [PipelineTask.from_dict(t) for t in raw_tasks]
-        for i, t in enumerate(all_tasks):
-            if i > 0:
-                self._prev_task_map[t["filepath"]] = all_tasks[i - 1]["filepath"]
-            if t.get("prescreen_status") and t["prescreen_status"] != "PENDING":
-                self._prescreen_results[t["filepath"]] = t["prescreen_status"]
+        prescreen_paths = set()
+        previous = None
+        for task in all_tasks:
+            filepath = task["filepath"]
+            status = task["prescreen_status"]
+            if previous is not None:
+                self._prev_task_map[filepath] = previous
+            prior_resolved = previous is None or previous in self._prescreen_results
+            if status == "PENDING":
+                prescreen_paths.add(filepath)
+            elif status in ("STATIC", "SUSPICIOUS"):
+                expected = self._cached_prior(task)
+                prior = self._prescreen_results.get(previous) == "SUSPICIOUS"
+                if expected is not None and (not prior_resolved or expected not in ("unknown", prior)):
+                    prescreen_paths.add(filepath)
+            if filepath not in prescreen_paths:
+                self._prescreen_results[filepath] = status
+            previous = filepath
 
-        pending_prescreen = [t for t in all_tasks if t["prescreen_status"] == "PENDING"]
-        pending_analysis = [t for t in all_tasks if t["prescreen_status"] == "SUSPICIOUS" and t["analysis_status"] == "PENDING"]
+        pending_prescreen = [t for t in all_tasks if t["filepath"] in prescreen_paths]
+        pending_analysis = [t for t in all_tasks if t["filepath"] not in prescreen_paths
+                            and t["prescreen_status"] == "SUSPICIOUS" and t["analysis_status"] == "PENDING"]
 
         # Rich 实时仪表盘启动 (支持断点续跑的进度种子回填)
         self.dashboard = PipelineDashboard(
@@ -1950,6 +2044,7 @@ class StreamingOrchestrator:
             render_enabled=self.render_enabled,
             enabled=self.dashboard_enabled,
             cam_name=self.cam_name,
+            batch_progress=self.batch_progress,
         )
         if self.observation is not None:
             self.observation.dashboard = self.dashboard
@@ -1961,29 +2056,22 @@ class StreamingOrchestrator:
 
         prescreen_done_pre = len(all_tasks) - len(pending_prescreen)
         analysis_done_pre = len(
-            [t for t in all_tasks if t["prescreen_status"] == "SUSPICIOUS" and t["analysis_status"] != "PENDING"]
+            [t for t in all_tasks if t["filepath"] not in prescreen_paths and
+             t["prescreen_status"] == "SUSPICIOUS" and t["analysis_status"] != "PENDING"]
         )
         self.dashboard.update_prescreen(completed=prescreen_done_pre, total=len(all_tasks))
         self.dashboard.analysis_cached = sum(
             t["prescreen_status"] == "SUSPICIOUS" and t["analysis_status"] in ("ANALYZED", "COMPLETED")
-            for t in all_tasks
+            for t in all_tasks if t["filepath"] not in prescreen_paths
         )
         self.dashboard.update_analysis(completed=analysis_done_pre, total=len(pending_analysis) + analysis_done_pre)
         self._sync_queue_levels()
 
         for task in all_tasks:
-            if task["prescreen_status"] == "PENDING":
+            if task["filepath"] in prescreen_paths:
                 self.prescreen_queue.put(task)
-            elif task["prescreen_status"] == "STATIC":
-                self.render_batch_queue.put({"filepath": task["filepath"], "status": "STATIC"})
-            elif task["prescreen_status"] == "SUSPICIOUS":
-                if task["analysis_status"] == "PENDING":
-                    self._queue_analysis_task(task)
-                else:
-                    self.render_batch_queue.put({"filepath": task["filepath"], "status": task["analysis_status"]})
-            elif task["prescreen_status"] != "PENDING":
-                status = "SKIPPED_EMPTY" if task["prescreen_status"] == "SKIPPED_EMPTY" else "FAILED"
-                self.render_batch_queue.put({"filepath": task["filepath"], "status": status})
+            else:
+                self._dispatch_cached_task(task)
 
         # 若无需执行预筛（例如断点续跑），或预热队列已积压足量任务，即刻解除预热门控
         if not pending_prescreen or len(pending_analysis) >= 6:
@@ -2011,7 +2099,6 @@ class StreamingOrchestrator:
                 gpu = "cuda"
             w_id = f"pre_{i}"
             t = threading.Thread(target=self._guard_worker, args=(self._prescreen_worker, gpu, w_id), daemon=True)
-            t.start()
             threads.append(t)
 
         analysis_max_workers = self.analysis_workers
@@ -2019,7 +2106,6 @@ class StreamingOrchestrator:
         for i in range(analysis_max_workers):
             w_id = f"ana_{i}"
             t = threading.Thread(target=self._guard_worker, args=(self._analysis_worker, analysis_device, w_id), daemon=True)
-            t.start()
             threads.append(t)
 
         det_cfg = self.config.get("detection", {})
@@ -2033,12 +2119,10 @@ class StreamingOrchestrator:
                     args=(self._analysis_worker, "cpu", w_id, cpu_max_dur_s),
                     daemon=True,
                 )
-                t.start()
                 threads.append(t)
 
         if self.render_enabled:
             t_rm = threading.Thread(target=self._guard_worker, args=(self._render_manager,), daemon=True)
-            t_rm.start()
             threads.append(t_rm)
 
         def _wait_queue_interruptible(q: queue.Queue):
@@ -2049,6 +2133,8 @@ class StreamingOrchestrator:
                     q.all_tasks_done.wait(timeout=0.2)
 
         try:
+            for t in threads:
+                t.start()
             # These are subdivisions of the outer streaming clock, not extra work.
             monitor = get_monitor()
             with monitor.stage(f"upstream_{self.date}_cam{self.cam_index}", include_in_total=False):
@@ -2074,21 +2160,28 @@ class StreamingOrchestrator:
             self.abort_event.set()
             self.stop_event.set()
             self.render_finished_event.set()
-            from src.hardware.ffmpeg import FFmpegProcessRegistry
             FFmpegProcessRegistry.mark_interrupted()
             FFmpegProcessRegistry.kill_all()
             if self.dashboard is not None and self.observation is None:
                 self.dashboard.stop()
                 self.dashboard = None
                 unregister_dashboard()
-            # 给工作线程 1 秒平稳收尾时间，避免孤儿线程继续向已关闭的 DB 发起请求
-            for t in threads:
-                t.join(timeout=1.0)
             raise
-
-        self.stop_event.set()
-        for t in threads:
-            t.join(timeout=5.0)
+        finally:
+            self.stop_event.set()
+            self._analysis_warmup_event.set()
+            try:
+                for t in threads:
+                    if t.is_alive():
+                        t.join(timeout=1.0 if self.abort_event.is_set() else 5.0)
+            finally:
+                pending = [t for t in threads if t.is_alive()]
+                for t in pending:
+                    FFmpegProcessRegistry.defer_worker(t)
+                if pending:
+                    names = ", ".join(t.name for t in pending)
+                    self._stop_for_unconfirmed_media("pipeline shutdown", MediaTerminationUnconfirmed(
+                        f"Worker termination unconfirmed: {names}"))
 
         if self.dashboard is not None and self.observation is None:
             self.dashboard.stop()
@@ -2143,17 +2236,21 @@ def process_date_cam(
     db: VlogDatabase, date: str, cam_index: int,
     skip_render: bool = False, dashboard_enabled: bool = True,
     force_render: bool = False, config: dict | None = None,
+    batch_progress: str | None = None, reanalyze: bool = False,
 ) -> bool:
     from src.stages.delivery_recovery import pending_transactions,recover_output,reject_legacy_recovery
     context={'role':'pipeline','date':date,'cam_index':cam_index}
-    if not force_render and db.is_render_completed(date,cam_index) and not pending_transactions(OUTPUT_DIR,context=context):
+    if not reanalyze and not force_render and db.is_render_completed(date,cam_index) and not pending_transactions(OUTPUT_DIR,context=context):
         with db._lock:
             completed = db.conn.execute(
                 'SELECT output_file FROM render_tasks WHERE date=? AND cam_index=?',
                 (date, cam_index),
             ).fetchone()
         reject_legacy_recovery(OUTPUT_DIR, completed['output_file'] or None)
-        return _process_date_cam_owned(db,date,cam_index,skip_render,dashboard_enabled,force_render,config)
+        return _process_date_cam_owned(
+            db, date, cam_index, skip_render, dashboard_enabled, force_render, config,
+            batch_progress=batch_progress,
+        )
     FFmpegProcessRegistry.require_cleanups()
     from src.core.process_lock import day_task_lease
     from src.core.profiles import resolve_camera_config
@@ -2165,19 +2262,31 @@ def process_date_cam(
     filename=resolve_output_filename(effective.get('output',{}).get('naming','DailyVlog_{date}_{mac}.mp4'),
                                      date,cam_index,sample_filepath=sample,config=effective)
     with day_task_lease(db.db_path,renderer.TEMP_DIR,OUTPUT_DIR/filename,date,cam_index):
+        if reanalyze and db.reanalysis_blockers([(date, cam_index)], force_render):
+            raise ValueError("该机位日期已交付，重析需要 --force-render")
         for backup in pending_transactions(OUTPUT_DIR,context=context):
             journal=json.loads((backup/'transaction.json').read_text(encoding='utf-8'))
             if Path(journal['output']).resolve()!=(OUTPUT_DIR/filename).resolve():
                 raise RuntimeError(f'Interrupted delivery destination differs; retained for inspection: {backup}')
         recover_output(OUTPUT_DIR/filename,mark_pending=lambda:db.set_render_status(date,cam_index,'PENDING',
                        error_msg='interrupted asset package recovered'))
-        return _process_date_cam_owned(db,date,cam_index,skip_render,dashboard_enabled,force_render,settings)
+        if reanalyze:
+            db.begin_reanalysis(date, cam_index)
+        success = _process_date_cam_owned(
+            db, date, cam_index, skip_render, dashboard_enabled, force_render, settings,
+            batch_progress=batch_progress,
+        )
+        # Keep retry intent until the filesystem delivery transaction also commits.
+        if success:
+            db.finish_reanalysis(date, cam_index)
+        return success
 
 
 def _process_date_cam_owned(
     db: VlogDatabase, date: str, cam_index: int,
     skip_render: bool = False, dashboard_enabled: bool = True,
     force_render: bool = False, config: dict | None = None,
+    batch_progress: str | None = None,
 ) -> bool:
     # Completion records survive moving delivered assets to offline storage.
     # Check before fingerprint invalidation so configuration changes cannot
@@ -2196,7 +2305,15 @@ def _process_date_cam_owned(
     try:
         logger.info("Starting %s cam%d run_id=%s", date, cam_index, observation.identity["run_id"],
                     extra={"event": "run_started"})
-        success = _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, config, observation)
+        if batch_progress is not None:
+            success = _execute_date_cam(
+                db, date, cam_index, skip_render, dashboard_enabled, config, observation,
+                batch_progress=batch_progress,
+            )
+        else:
+            success = _execute_date_cam(
+                db, date, cam_index, skip_render, dashboard_enabled, config, observation,
+            )
         if success:
             status = "analysis_completed" if skip_render else "completed"
         return success
@@ -2222,7 +2339,8 @@ def _process_date_cam_owned(
             current_run.reset(token)
 
 
-def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, config, observation):
+def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, config, observation,
+                      batch_progress: str | None = None):
     if config is None:
         config = load_config()
     if config.get("cameras"):
@@ -2297,14 +2415,15 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
         total_duration_s=total_input_dur,
         output_path=str(OUTPUT_DIR / output_name),
         cam_name=cam_display,
+        batch_progress=batch_progress,
         device_info="CPU（预筛、精析与渲染）" if uses_software_pipeline(config) else None,
+        config=config,
     )
     logger.info("=== STREAMING pipeline %s cam%d start: %d files, %.1fs ===", date, cam_index, total_files, total_input_dur)
     output_path = OUTPUT_DIR / output_name
 
     from src.hardware.render_cache import render_fingerprint, save_manifest
-    def final_fingerprint():
-        rows = db.get_all_file_tasks_for_date(date, cam_index)
+    def final_fingerprint(rows):
         decisions = [
             {
                 "filepath": r.get("filepath"),
@@ -2322,8 +2441,13 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
         ]
         return render_fingerprint([r["filepath"] for r in rows], json.dumps(decisions, sort_keys=True),
                                   "final", out_cfg.get("fps", 20), out_cfg, out_cfg.get("audio", {}), config)
-    orchestrator = StreamingOrchestrator(db, date, cam_index, config, render_enabled=not skip_render,
-                                         dashboard_enabled=dashboard_enabled, cam_name=cam_display)
+    orchestrator = StreamingOrchestrator(
+        db, date, cam_index, config,
+        render_enabled=not skip_render,
+        dashboard_enabled=dashboard_enabled,
+        cam_name=cam_display,
+        batch_progress=batch_progress,
+    )
     def fail(message, reason="PIPELINE_FAILED"):
         observation.reason = reason
         logger.error("Pipeline %s cam%d failed: %s", date, cam_index, message,
@@ -2496,15 +2620,35 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
             db=db,
             config=config,
             media_metrics=media_metrics,
+            rendered_batch_by_file=orchestrator.rendered_batch_by_file,
         )
         if not assets_ok:
             return fail("required companion assets failed", "DELIVERY_COMPANION_FAILED")
         observation.set_phase("交付提交中")
-        fingerprint = final_fingerprint()
+        final_rows = db.get_all_file_tasks_for_date(date, cam_index)
+        fingerprint = final_fingerprint(final_rows)
         with promote_vlog_assets(candidate, output_path, config,fingerprint=fingerprint,
                                  context={'role':'pipeline','date':date,'cam_index':cam_index}):
+            verify_analysis_inputs((r for r in final_rows if not is_skipped_source(r)), config)
             save_manifest(output_path, fingerprint)
-            db.set_render_status(date, cam_index, "COMPLETED", output_file=str(output_path))
+            delivered_size = media_metrics.get("size_bytes")
+            if delivered_size is None and output_path.is_file():
+                try:
+                    delivered_size = output_path.stat().st_size
+                except OSError:
+                    delivered_size = None
+            db.set_render_status(
+                date,
+                cam_index,
+                "COMPLETED",
+                output_file=str(output_path),
+                run_id=run_context.get("run_id"),
+                output_size_bytes=int(delivered_size) if delivered_size is not None else None,
+                vlog_duration_s=media_metrics.get("duration_s"),
+                source_duration_s=round(float(total_input_dur), 3),
+                config_hash=str(fingerprint)[:16] if fingerprint else None,
+                max_clock_error_ticks=media_metrics.get("max_clock_error_ticks"),
+            )
             if not db.is_render_completed(date, cam_index):
                 raise RuntimeError("completion record was not committed")
         observation.committed = True
@@ -2521,6 +2665,9 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
         retain_candidate = True
         record_media_failure("delivery commit", exc)
         raise
+    except AnalysisInputChanged as exc:
+        db.reset_source_analysis(exc.filepath)
+        return fail(str(exc), "ANALYSIS_INPUT_CHANGED")
     except Exception as exc:
         logger.exception("Delivery commit failed")
         return fail(f"delivery commit failed: {exc}")
@@ -2569,6 +2716,171 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
     return True
 
 
+def filter_failed_groups(
+    db: VlogDatabase,
+    groups: list[tuple[str, int]],
+) -> list[tuple[str, int]]:
+    """Keep only (date, cam_index) groups whose render status is FAILED or that have FAILED file tasks."""
+    if not groups:
+        return []
+    failed_keys: set[tuple[str, int]] = set()
+    with db._lock:
+        for row in db.conn.execute("SELECT date, cam_index FROM render_tasks WHERE status = 'FAILED'"):
+            failed_keys.add((str(row["date"]), int(row["cam_index"])))
+        for row in db.conn.execute(
+            """SELECT DISTINCT date, cam_index FROM file_tasks
+               WHERE prescreen_status = 'FAILED' OR analysis_status = 'FAILED'"""
+        ):
+            failed_keys.add((str(row["date"]), int(row["cam_index"])))
+        failed_keys.update(pending_reanalysis_groups(db.conn))
+    return [(d, cam) for d, cam in groups if (str(d), int(cam)) in failed_keys]
+
+
+def execute_date_cam_groups(
+    db: VlogDatabase,
+    groups: list[tuple[str, int]],
+    *,
+    config: dict | None = None,
+    skip_render: bool = False,
+    dashboard_enabled: bool = True,
+    force_render: bool = False,
+    verified_input_dirs: list[str] | None = None,
+    output_dir: Path | None = None,
+    reanalyze: bool = False,
+    process_fn=None,
+    disk_check_fn=None,
+    storage_check_fn=None,
+    cleanup_fn=None,
+    summary_item_fn=None,
+    banner_fn=None,
+    show_batch_banner_for_single: bool = False,
+    print_summary_table: bool = True,
+) -> dict:
+    """Shared multi-day execution loop used by both run_pipeline() and filtered CLI runs."""
+    if not groups:
+        return {
+            "total": 0, "ok": 0, "failed": 0, "skipped": 0,
+            "remaining": 0, "stopped_reason": None, "summary_items": [],
+        }
+
+    cfg = config if config is not None else load_config()
+    out_dir = output_dir if output_dir is not None else OUTPUT_DIR
+    run_one = process_fn or process_date_cam
+    check_disk = disk_check_fn or check_disk_space
+    check_storage = storage_check_fn or check_input_storage
+    do_cleanup = cleanup_fn or cleanup_resources
+    build_summary = summary_item_fn or build_batch_summary_item
+    print_banner = banner_fn or print_batch_startup_banner
+
+    if len(groups) > 1 or show_batch_banner_for_single:
+        dates = sorted({d for d, _ in groups})
+        from src.stages.scanner import resolve_camera_ui_name
+        cam_names = set()
+        for d, c in groups:
+            sample = db.first_source_path(d, c)
+            s_dir = str(Path(sample).parent) if sample else ""
+            cam_names.add(resolve_camera_ui_name(s_dir, cam_index=c, config=cfg))
+        print_banner(
+            total_groups=len(groups),
+            date_range=(dates[0], dates[-1]),
+            cameras=sorted(cam_names),
+            output_dir=str(out_dir),
+            device_info="CPU（预筛、精析与渲染）" if uses_software_pipeline(cfg) else None,
+            config=cfg,
+        )
+
+    ok, failed, skipped = 0, 0, 0
+    stopped_reason: str | None = None
+    batch_summary_list: list[dict] = []
+    total = len(groups)
+    for idx, (date, cam_index) in enumerate(groups, 1):
+        already_completed = not force_render and db.is_render_completed(date, cam_index)
+        if not already_completed and not check_disk(out_dir):
+            stopped_reason = "LOW_DISK_SPACE"
+            logger.warning("Batch stopped: LOW_DISK_SPACE; %d groups remain", total - ok - failed - skipped)
+            break
+        if not already_completed and verified_input_dirs:
+            bad_dir = check_storage(verified_input_dirs)
+            if bad_dir is not None:
+                stopped_reason = "INPUT_STORAGE_UNAVAILABLE"
+                logger.error(
+                    "Batch stopped: INPUT_STORAGE_UNAVAILABLE (%s); %d groups remain",
+                    bad_dir, total - ok - failed - skipped,
+                )
+                break
+
+        t0 = time.monotonic()
+        success = False
+        batch_progress = f"[{idx}/{total}]" if total > 1 else None
+        call_kwargs: dict = {
+            "skip_render": skip_render,
+            "dashboard_enabled": dashboard_enabled,
+            "force_render": force_render,
+            "config": config,
+        }
+        if reanalyze:
+            call_kwargs["reanalyze"] = True
+        if batch_progress is not None:
+            call_kwargs["batch_progress"] = batch_progress
+        try:
+            if run_one(db, date, cam_index, **call_kwargs):
+                if already_completed:
+                    skipped += 1
+                else:
+                    ok += 1
+                success = True
+            else:
+                failed += 1
+        except KeyboardInterrupt:
+            FFmpegProcessRegistry.mark_interrupted()
+            FFmpegProcessRegistry.kill_all()
+            logger.warning("Batch pipeline interrupted. Halting batch execution.")
+            raise
+        except MediaTerminationUnconfirmed:
+            logger.exception("Batch stopped: MEDIA_TERMINATION_UNCONFIRMED")
+            failed += 1
+            stopped_reason = "MEDIA_TERMINATION_UNCONFIRMED"
+        except InputStorageUnavailable:
+            logger.exception("Batch stopped: INPUT_STORAGE_UNAVAILABLE")
+            failed += 1
+            stopped_reason = "INPUT_STORAGE_UNAVAILABLE"
+        except Exception:
+            logger.exception("pipeline crash")
+            failed += 1
+        finally:
+            wall_s = time.monotonic() - t0
+            status = "SKIPPED" if success and already_completed else ("SUCCESS" if success else "FAILED")
+            batch_summary_list.append(build_summary(
+                db, date, cam_index, out_dir, cfg, wall_s, status, skip_render=skip_render,
+            ))
+
+        # A day may return False after recording a fatal reader failure.
+        # Inspect before cleanup so successful later termination cannot
+        # silently turn that failure into permission to continue this batch.
+        try:
+            FFmpegProcessRegistry.require_cleanups()
+        except MediaTerminationUnconfirmed:
+            logger.exception("Batch stopped: MEDIA_TERMINATION_UNCONFIRMED")
+            stopped_reason = "MEDIA_TERMINATION_UNCONFIRMED"
+        do_cleanup()
+        if stopped_reason:
+            break
+
+    if print_summary_table and len(groups) > 1:
+        from src.ui import print_batch_summary_table
+        print_batch_summary_table(batch_summary_list)
+
+    return {
+        "total": total,
+        "ok": ok,
+        "failed": failed,
+        "skipped": skipped,
+        "remaining": total - ok - failed - skipped,
+        "stopped_reason": stopped_reason,
+        "summary_items": batch_summary_list,
+    }
+
+
 def run_pipeline(skip_render: bool = False, input_dir: list[str] | None = None, dashboard_enabled: bool = True,
                  force_render: bool = False, config: dict | None = None) -> dict:
     FFmpegProcessRegistry.require_cleanups()
@@ -2591,93 +2903,32 @@ def run_pipeline(skip_render: bool = False, input_dir: list[str] | None = None, 
         if not groups:
             return {"total": 0, "ok": 0, "failed": 0, "skipped": 0, "remaining": 0, "stopped_reason": None}
 
-        # Rich 批量任务启动 Banner
-        dates = sorted(set(d for d, _ in groups))
-        from src.stages.scanner import resolve_camera_ui_name
-        cam_names = set()
-        for d, c in groups:
-            sample = db.first_source_path(d, c)
-            s_dir = str(Path(sample).parent) if sample else ""
-            cam_names.add(resolve_camera_ui_name(s_dir, cam_index=c, config=config or load_config()))
-        cam_labels = sorted(cam_names)
-        print_batch_startup_banner(
-            total_groups=len(groups),
-            date_range=(dates[0], dates[-1]),
-            cameras=cam_labels,
-            output_dir=str(OUTPUT_DIR),
-            device_info="CPU（预筛、精析与渲染）" if uses_software_pipeline(config or load_config()) else None,
+        outcome = execute_date_cam_groups(
+            db,
+            groups,
+            config=config,
+            skip_render=skip_render,
+            dashboard_enabled=dashboard_enabled,
+            force_render=force_render,
+            verified_input_dirs=verified_input_dirs,
+            output_dir=OUTPUT_DIR,
+            process_fn=process_date_cam,
+            disk_check_fn=check_disk_space,
+            storage_check_fn=check_input_storage,
+            cleanup_fn=cleanup_resources,
+            summary_item_fn=build_batch_summary_item,
+            banner_fn=print_batch_startup_banner,
+            show_batch_banner_for_single=True,
+            print_summary_table=True,
         )
-
-        ok, failed, skipped = 0, 0, 0
-        stopped_reason = None
-        batch_summary_list = []
-        for date, cam_index in groups:
-            already_completed = not force_render and db.is_render_completed(date, cam_index)
-            if not already_completed and not check_disk_space(OUTPUT_DIR):
-                stopped_reason = "LOW_DISK_SPACE"
-                logger.warning("Batch stopped: LOW_DISK_SPACE; %d groups remain", len(groups) - ok - failed - skipped)
-                break
-            if not already_completed and verified_input_dirs:
-                bad_dir = check_input_storage(verified_input_dirs)
-                if bad_dir is not None:
-                    stopped_reason = "INPUT_STORAGE_UNAVAILABLE"
-                    logger.error(
-                        "Batch stopped: INPUT_STORAGE_UNAVAILABLE (%s); %d groups remain",
-                        bad_dir, len(groups) - ok - failed - skipped,
-                    )
-                    break
-            t0 = time.monotonic()
-            success = False
-            try:
-                if process_date_cam(db, date, cam_index, skip_render=skip_render,
-                                    dashboard_enabled=dashboard_enabled, force_render=force_render, config=config):
-                    if already_completed:
-                        skipped += 1
-                    else:
-                        ok += 1
-                    success = True
-                else:
-                    failed += 1
-            except KeyboardInterrupt:
-                FFmpegProcessRegistry.mark_interrupted()
-                FFmpegProcessRegistry.kill_all()
-                logger.warning("run_pipeline interrupted. Halting batch pipeline.")
-                raise
-            except MediaTerminationUnconfirmed:
-                logger.exception("Batch stopped: MEDIA_TERMINATION_UNCONFIRMED")
-                failed += 1
-                stopped_reason = "MEDIA_TERMINATION_UNCONFIRMED"
-            except InputStorageUnavailable:
-                logger.exception("Batch stopped: INPUT_STORAGE_UNAVAILABLE")
-                failed += 1
-                stopped_reason = "INPUT_STORAGE_UNAVAILABLE"
-            except Exception:
-                logger.exception("pipeline crash")
-                failed += 1
-            finally:
-                wall_s = time.monotonic() - t0
-                status = "SKIPPED" if success and already_completed else ("SUCCESS" if success else "FAILED")
-                batch_summary_list.append(build_batch_summary_item(
-                    db, date, cam_index, OUTPUT_DIR, load_config(), wall_s, status, skip_render=skip_render,
-                ))
-            # A day may return False after recording a fatal reader failure.
-            # Inspect before cleanup so successful later termination cannot
-            # silently turn that failure into permission to continue this batch.
-            try:
-                FFmpegProcessRegistry.require_cleanups()
-            except MediaTerminationUnconfirmed:
-                logger.exception("Batch stopped: MEDIA_TERMINATION_UNCONFIRMED")
-                stopped_reason = "MEDIA_TERMINATION_UNCONFIRMED"
-            cleanup_resources()
-            if stopped_reason:
-                break
-
-        if len(groups) > 1:
-            from src.ui import print_batch_summary_table
-            print_batch_summary_table(batch_summary_list)
-
-        return {"total": len(groups), "ok": ok, "failed": failed, "skipped": skipped,
-                "remaining": len(groups) - ok - failed - skipped, "stopped_reason": stopped_reason}
+        return {
+            "total": outcome["total"],
+            "ok": outcome["ok"],
+            "failed": outcome["failed"],
+            "skipped": outcome["skipped"],
+            "remaining": outcome["remaining"],
+            "stopped_reason": outcome["stopped_reason"],
+        }
     finally:
         monitor.shutdown()
         db.close()
@@ -2686,6 +2937,8 @@ def run_pipeline(skip_render: bool = False, input_dir: list[str] | None = None, 
 __all__ = [
     "StreamingOrchestrator",
     "WorkStealingManager",
+    "execute_date_cam_groups",
+    "filter_failed_groups",
     "process_date_cam",
     "run_pipeline",
 ]

@@ -2,21 +2,24 @@
 
 Usage:
   uv run python main.py                       # 完整流水线 (自动扫描全量未处理素材并运行)
-  uv run python main.py --doctor              # 系统与硬件就绪体检 (FFmpeg/CUDA/显存/NAS/模型)
-  uv run python main.py --status              # 查看数据库内所有日期与机位的处理进度大表
+  uv run python main.py --doctor [--json]     # 系统与硬件就绪体检 (FFmpeg/CUDA/显存/NAS/模型)
+  uv run python main.py --status [--all]      # 查看归档处理进度 (支持 --days/--cam/--failed/--json)
   uv run python main.py --scan                # 仅执行素材目录扫描入库
   uv run python main.py --date 2026-03-20     # 处理指定日期 (支持 20260320 或 2026-03-20)
   uv run python main.py --date-range 20260320..20260324 # 批量处理日期范围
-  uv run python main.py --days 3              # 处理最近 3 天素材
+  uv run python main.py --days 3 --cam baby_room        # 按最近天数与机位别名处理
+  uv run python main.py --failed              # 仅重跑失败的日期机位组
   uv run python main.py --no-render           # 仅执行预筛选与 AI 精析，跳过渲染
-  uv run python main.py --dry-run             # 规划预览模式，不启动实际转码
+  uv run python main.py --dry-run [--json]    # 只读规划预览模式，不写入数据库也不转码
+  uv run python main.py --exclude PATH        # 将损坏原片标记为 SKIPPED_EXCLUDED
+  uv run python main.py --migrate-root OLD NEW          # 迁移任务库中的源目录路径前缀
   uv run python main.py --no-tui              # 禁用交互式仪表盘，使用流式心跳日志
 """
 
+import json
 import logging
 import shutil
 import sys
-import time
 from pathlib import Path
 
 try:
@@ -26,12 +29,12 @@ except Exception:
     pass
 
 if __name__ == "__main__":
-    print("HomeVlog 正在加载配置和运行环境…", flush=True)
+    if "--json" not in sys.argv:
+        print("HomeVlog 正在加载配置和运行环境…", flush=True)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from src.core.utils import (
-    InputStorageUnavailable,
     setup_logging,
     load_config,
     cleanup_temp_artifacts,
@@ -41,7 +44,12 @@ from src.core.utils import (
 )
 from src.hardware.lifecycle import cleanup_resources
 from src.hardware.scheduler import reset_semaphores
-from src.pipeline import run_pipeline, process_date_cam
+from src.pipeline import (
+    execute_date_cam_groups,
+    filter_failed_groups,
+    process_date_cam,
+    run_pipeline,
+)
 from src.hardware.autotune import apply_auto_tune
 from src.hardware.ffmpeg import FFmpegProcessRegistry, MediaTerminationUnconfirmed
 from src.stages.companion import build_batch_summary_item
@@ -50,8 +58,11 @@ from src.stages.scanner import ScanResult, scan_directory, get_date_cam_groups, 
 from src.ui import (
     build_arg_parser,
     resolve_cli_dates,
+    resolve_cli_camera,
     print_doctor_report,
     print_status_table,
+    build_dry_run_plan,
+    print_dry_run_plan,
     print_scan_results,
     print_batch_startup_banner,
     print_batch_summary_table,
@@ -61,12 +72,71 @@ from src.ui import (
 logger = setup_logging()
 
 
+def _validate_cli_combinations(parser, args) -> None:
+    """Reject ambiguous or contradictory CLI mode combinations before touching the database."""
+    standalone_modes = [
+        flag for flag, active in (
+            ("--doctor", bool(args.doctor)),
+            ("--status", bool(args.status)),
+            ("--exclude", bool(args.exclude)),
+            ("--migrate-root", bool(args.migrate_root)),
+            ("--scan", bool(args.scan)),
+        )
+        if active
+    ]
+    if args.cam is not None and not str(args.cam).strip():
+        parser.error("机位标识不能为空")
+    if len(standalone_modes) > 1:
+        parser.error(f"参数冲突：{' 与 '.join(standalone_modes)} 不能同时使用")
+    if args.dry_run and standalone_modes:
+        parser.error(f"参数冲突：--dry-run 不能与 {standalone_modes[0]} 同时使用（--dry-run 仅用于预览流水线执行计划）")
+    if args.reanalyze and any((args.doctor, args.status, args.exclude, args.migrate_root, args.scan)):
+        parser.error(f"参数冲突：--reanalyze 不能与 {standalone_modes[0]} 同时使用")
+    if args.clean_temp and any((args.status, args.exclude, args.migrate_root)):
+        conflict = next(f for f in standalone_modes if f in ("--status", "--exclude", "--migrate-root"))
+        parser.error(f"参数冲突：--clean-temp 不能与 {conflict} 同时使用")
+
+
+def _resolve_cam_or_exit(cam_spec, db, config) -> int | None:
+    if cam_spec is None:
+        return None
+    try:
+        return resolve_cli_camera(cam_spec, db=db, config=config)
+    except ValueError as exc:
+        console.print(f"[bold red]参数错误:[/] {exc}")
+        sys.exit(1)
+
+
+def _build_camera_display_map(db, groups, config, input_dirs) -> dict[int, str]:
+    cam_map: dict[int, str] = {}
+    for d, cam in groups:
+        if cam not in cam_map:
+            sample = db.first_source_path(d, cam)
+            s_dir = str(Path(sample).parent) if sample else (input_dirs[0] if input_dirs else "")
+            cam_map[cam] = resolve_camera_ui_name(s_dir, cam_index=cam, config=config)
+    return cam_map
+
+
 def main():
     parser = build_arg_parser()
     args = parser.parse_args()
+    _validate_cli_combinations(parser, args)
 
-    # Dry-run still scans/persists tasks; --config can replace live budgets.
-    if args.config or not (args.doctor or args.status):
+    has_run_intent = bool(
+        args.date or args.date_range or args.days is not None or args.scan
+        or args.status or args.reanalyze or args.failed or args.force_render
+    )
+    is_read_only = bool(args.doctor or args.status or args.dry_run)
+    is_lightweight = bool(
+        is_read_only
+        or args.exclude
+        or args.migrate_root
+        or (args.clean_temp and not has_run_intent)
+    )
+
+    # Read-only commands without --config skip media cleanup enforcement;
+    # mutating commands and --config always require confirmed cleanup.
+    if args.config or not is_read_only:
         try:
             FFmpegProcessRegistry.require_cleanups()
         except MediaTerminationUnconfirmed as exc:
@@ -76,8 +146,11 @@ def main():
     if args.debug:
         setup_logging(level_override=logging.DEBUG)
 
-    # Startup logging can load settings before CLI composition.
-    config = load_config(args.config, reload=True, prepare=apply_auto_tune)
+    # Skip heavy auto-tune probing on read-only / maintenance commands.
+    if is_lightweight:
+        config = load_config(args.config, reload=True)
+    else:
+        config = load_config(args.config, reload=True, prepare=apply_auto_tune)
     if args.config:
         reset_semaphores()
 
@@ -85,11 +158,17 @@ def main():
         config.setdefault("recovery", {})["skip_corrupt"] = True
     log_path = next((h.baseFilename for h in logger.handlers
                      if getattr(h, "homevlog_role", None) == "run"), "logs/runs")
-    console.print(f"HomeVlog 已初始化，运行日志: {log_path}", markup=False)
+    if not args.as_json:
+        console.print(f"HomeVlog 已初始化，运行日志: {log_path}", markup=False)
 
     # 1. 独立系统与硬件就绪体检 (--doctor)
     if args.doctor:
-        if not print_doctor_report(console):
+        doctor_ok = (
+            print_doctor_report(console, as_json=True)
+            if args.as_json
+            else print_doctor_report(console)
+        )
+        if not doctor_ok:
             sys.exit(1)
         return
 
@@ -102,92 +181,141 @@ def main():
     dashboard_enabled = not args.no_tui
     skip_render = args.no_render or args.stage == "analyze"
 
-    # 3. 数据库状态速查总览表 (--status)
-    if args.status:
-        db = VlogDatabase()
-        try:
-            cam_map = {}
-            groups = get_date_cam_groups(db)
-            for d, cam in groups:
-                if cam not in cam_map:
-                    sample = db.first_source_path(d, cam)
-                    s_dir = str(Path(sample).parent) if sample else (input_dirs[0] if input_dirs else "")
-                    cam_map[cam] = resolve_camera_ui_name(s_dir, cam_index=cam, config=config)
-            print_status_table(db, camera_display_names=cam_map)
-        finally:
-            db.close()
-        return
-
-    # 4. 重析缓存重置 (--reanalyze)
+    # 日期参数统一前置解析（区分“未指定日期=None”与显式日期集合）
+    has_date_filter = bool(args.date or args.date_range or args.days is not None)
     target_dates = []
     try:
         target_dates = resolve_cli_dates(args)
     except ValueError as e:
         console.print(f"[bold red]参数错误:[/] {e}")
         sys.exit(1)
+    date_filter: list[str] | None = target_dates if has_date_filter else None
 
-    if args.reanalyze and not args.dry_run:
+    # 2. 维护操作：手动排除损坏原片 (--exclude)
+    if args.exclude:
         db = VlogDatabase()
         try:
-            groups = get_date_cam_groups(db, dates=target_dates, cam_index=args.cam)
-            from contextlib import ExitStack
-            from src.core.process_lock import workspace_lease, database_day_lease
+            task = db.get_file_task(args.exclude)
+            if task is None:
+                if args.as_json:
+                    print(json.dumps({"excluded": False, "filepath": args.exclude, "error": "not_found"}, ensure_ascii=False))
+                else:
+                    console.print(f"[bold red]未在任务库中找到指定原片:[/] {args.exclude}")
+                sys.exit(1)
+            from src.core.process_lock import workspace_lease
             from src.stages import renderer
-            with ExitStack() as ownership:
-                ownership.enter_context(workspace_lease(renderer.TEMP_DIR))
-                for d,cam in sorted(groups):
-                    ownership.enter_context(database_day_lease(db.db_path,d,cam))
-                with db._lock:
-                    if not args.force_render and any(
-                        db.conn.execute("SELECT 1 FROM render_tasks WHERE date=? AND cam_index=? AND status='COMPLETED'", (d, c)).fetchone()
-                        for d, c in groups
-                    ):
-                        parser.error("所选范围包含已交付日期；重析请同时使用 --force-render（尚未重置任何数据）")
-                    try:
-                        for d, cam in groups:
-                            db.conn.execute(
-                                """UPDATE file_tasks SET prescreen_status='PENDING', prescreen_result=NULL,
-                                   analysis_status='PENDING', processing_fingerprint=NULL,
-                                   retry_count=0, error_msg=NULL WHERE date=? AND cam_index=?""", (d, cam),
-                            )
-                            db.conn.execute(
-                                """DELETE FROM segments
-                                   WHERE file_id IN (
-                                       SELECT id FROM file_tasks WHERE date=? AND cam_index=?
-                                   )""",
-                                (d, cam),
-                            )
-                        db.conn.commit()
-                    except BaseException:
-                        db.conn.rollback()
-                        raise
-            console.print(f"[bold cyan]ℹ 已重置所选 {len(groups)} 个日期机位组的分析缓存。[/bold cyan]")
+            with workspace_lease(renderer.TEMP_DIR):
+                db.exclude_file_task(args.exclude, reason=args.exclude_reason)
+            if args.as_json:
+                print(json.dumps({
+                    "excluded": True,
+                    "filepath": args.exclude,
+                    "date": task["date"],
+                    "cam_index": task["cam_index"],
+                    "reason": args.exclude_reason,
+                }, ensure_ascii=False, indent=2))
+            else:
+                console.print(
+                    f"[bold green]✔ 已标记排除:[/] {args.exclude} "
+                    f"(日期 {task['date']}, 机位 {task['cam_index']}, 原因: {args.exclude_reason})"
+                )
         finally:
             db.close()
+        return
 
-    # 2. 独立或前置清理临时批次文件 (--clean-temp)
-    if args.clean_temp and not args.dry_run:
+    # 3. 维护操作：批量迁移源目录路径前缀 (--migrate-root OLD NEW)
+    if args.migrate_root:
+        old_prefix, new_prefix = args.migrate_root
+        db = VlogDatabase()
+        try:
+            from src.core.process_lock import workspace_lease
+            from src.stages import renderer
+            try:
+                with workspace_lease(renderer.TEMP_DIR):
+                    stats = db.migrate_source_root(old_prefix, new_prefix, config=config)
+            except ValueError as exc:
+                if args.as_json:
+                    print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+                    raise SystemExit(2) from exc
+                parser.error(str(exc))
+            if args.as_json:
+                print(json.dumps({
+                    "old_prefix": old_prefix,
+                    "new_prefix": new_prefix,
+                    **stats,
+                }, ensure_ascii=False, indent=2))
+            else:
+                console.print(
+                    f"[bold green]✔ 路径前缀迁移完成:[/] '{old_prefix}' -> '{new_prefix}' | "
+                    f"更新原片={stats['file_tasks_updated']}, 更新机位={stats['camera_registry_updated']}, "
+                    f"待复核指纹={stats['fingerprints_invalidated']}（未交付日期将在下次运行时安全重析，已交付日期保持覆盖保护）"
+                )
+        finally:
+            db.close()
+        return
+
+    # 4. 数据库状态速查总览表 (--status，严格只读连接，不建库也不触发 Schema 迁移)
+    if args.status:
+        try:
+            db = VlogDatabase(read_only=True)
+        except FileNotFoundError:
+            empty_report = {
+                "summary": {
+                    "total_groups": 0, "completed": 0, "failed": 0, "rendering": 0,
+                    "pending": 0, "archived_offline": 0, "archive_unchecked": 0, "total_files": 0,
+                    "total_source_hours": 0.0, "total_output_gb": 0.0,
+                },
+                "hidden_completed_count": 0,
+                "filters": {
+                    "dates": date_filter or [],
+                    "cam_index": None,
+                    "only_failed": args.failed,
+                    "show_all": args.show_all,
+                    "recent_days": 14,
+                },
+                "groups": [],
+            }
+            if args.as_json:
+                print(json.dumps(empty_report, ensure_ascii=False, indent=2), flush=True)
+            else:
+                console.print("[yellow]尚未初始化任务数据库。可先运行 'uv run python main.py --scan' 扫描素材。[/yellow]")
+            return
+        try:
+            target_cam = _resolve_cam_or_exit(args.cam, db, config)
+            groups = get_date_cam_groups(db, dates=date_filter, cam_index=target_cam)
+            cam_map = _build_camera_display_map(db, groups, config, input_dirs)
+            print_status_table(
+                db,
+                camera_display_names=cam_map,
+                dates=date_filter,
+                cam_index=target_cam,
+                only_failed=args.failed,
+                show_all=args.show_all,
+                as_json=args.as_json,
+            )
+        finally:
+            db.close()
+        return
+
+    # 6. 独立或前置清理临时批次文件 (--clean-temp)
+    if args.clean_temp and not args.dry_run and not args.reanalyze:
         cleanup_temp_artifacts(clean_batches=True)
         console.print("[bold green]✔ 临时渲染批次与中间碎片已全部清理完毕。[/bold green]")
-        # 若未指定任何其他操作或目标，清理完成后直接退出
-        if not (args.date or args.date_range or args.days or args.scan or args.status or args.reanalyze):
+        if not has_run_intent:
             return
 
     try:
-        # 5. 纯扫描模式 (--scan)
+        # 7. 纯扫描模式 (--scan)
         if args.scan:
             db = VlogDatabase()
             try:
                 scan_res = scan_directory(db, input_dir=input_dirs)
-                groups = get_date_cam_groups(db)
+                target_cam = _resolve_cam_or_exit(args.cam, db, config)
+                groups = get_date_cam_groups(db, dates=date_filter, cam_index=target_cam)
                 if groups:
-                    cam_map = {}
+                    cam_map = _build_camera_display_map(db, groups, config, input_dirs)
                     group_stats = {}
                     for d, cam in groups:
-                        if cam not in cam_map:
-                            sample = db.first_source_path(d, cam)
-                            s_dir = str(Path(sample).parent) if sample else (input_dirs[0] if input_dirs else "")
-                            cam_map[cam] = resolve_camera_ui_name(s_dir, cam_index=cam, config=config)
                         totals = db.source_totals(d, cam)
                         done_c, count = totals["screened"], totals["files"]
                         st_tag = "[green]已就绪[/green]" if done_c == count else f"[yellow]{done_c}/{count}[/yellow]"
@@ -204,37 +332,53 @@ def main():
                 db.close()
             return
 
-        # 6. 规划预览模式 (--dry-run)
+        # 8. 只读规划预览模式 (--dry-run)：严格只读连接，绝不扫描、建表、迁移或修改数据库
         if args.dry_run:
-            from rich.panel import Panel
-            from rich.table import Table
-            db = VlogDatabase()
             try:
-                scan_directory(db, input_dir=input_dirs)
-                active_groups = get_date_cam_groups(db, dates=target_dates, cam_index=args.cam)
-
-                table = Table.grid(padding=(0, 2))
-                table.add_column(style="bold cyan", justify="right")
-                table.add_column(style="white")
-                table.add_row("🎯 规划执行组:", f"共 [bold yellow]{len(active_groups)}[/] 个日期机位组")
-                table.add_row("⚙️ 执行阶段:", f"[bold magenta]{args.stage.upper()}[/] (跳过渲染: {skip_render})")
-                table.add_row("🖥️ 终端显示:", "实时仪表盘 (Live TUI)" if dashboard_enabled else "无头流式心跳 (Plain Text)")
-
-                total_files_sum = 0
-                total_dur_sum = 0.0
-                for d, c in active_groups:
-                    totals = db.source_totals(d, c)
-                    total_files_sum += totals["files"]
-                    total_dur_sum += totals["duration"]
-
-                table.add_row("📊 预计素材总量:", f"[bold green]{total_files_sum}[/] 个切片 (总计 [bold yellow]{total_dur_sum/3600:.2f}[/] 小时)")
-                panel = Panel(table, title="[bold blue]🔍 HomeVlog 规划预览 (Dry Run)[/bold blue]", border_style="bright_blue", padding=(1, 2))
-                console.print(panel)
+                db = VlogDatabase(read_only=True)
+            except FileNotFoundError:
+                empty_plan = {
+                    "read_only": True,
+                    "total_groups": 0,
+                    "total_files": 0,
+                    "total_source_hours": 0.0,
+                    "action_counts": {},
+                    "groups": [],
+                }
+                print_dry_run_plan(
+                    empty_plan,
+                    stage=args.stage,
+                    skip_render=skip_render,
+                    dashboard_enabled=dashboard_enabled,
+                    as_json=args.as_json,
+                )
+                return
+            try:
+                target_cam = _resolve_cam_or_exit(args.cam, db, config)
+                active_groups = get_date_cam_groups(db, dates=date_filter, cam_index=target_cam)
+                if args.failed:
+                    active_groups = filter_failed_groups(db, active_groups)
+                cam_map = _build_camera_display_map(db, active_groups, config, input_dirs)
+                plan = build_dry_run_plan(
+                    db,
+                    groups=active_groups,
+                    camera_display_names=cam_map,
+                    skip_render=skip_render,
+                    force_render=args.force_render,
+                    reanalyze=args.reanalyze,
+                )
+                print_dry_run_plan(
+                    plan,
+                    stage=args.stage,
+                    skip_render=skip_render,
+                    dashboard_enabled=dashboard_enabled,
+                    as_json=args.as_json,
+                )
             finally:
                 db.close()
             return
 
-        # 7. 指定日期或日期范围批处理 (--date, --date-range, --days)
+        # 9. 运行前依赖检查
         missing_bins = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
         if missing_bins:
             console.print(
@@ -243,106 +387,70 @@ def main():
             )
             sys.exit(1)
 
-        if target_dates or args.cam is not None:
-            cleanup_temp_artifacts()
+        # 选择本次处理组，并在重置任一组之前统一检查交付保护。
+        if has_date_filter or args.cam is not None or args.failed or args.reanalyze:
             db = VlogDatabase()
             monitor = None
             try:
                 scan_result = scan_directory(db, input_dir=input_dirs)
                 verified_input_dirs = list(input_dirs) if isinstance(scan_result, ScanResult) else []
-                active_groups = get_date_cam_groups(db, dates=target_dates, cam_index=args.cam)
+                target_cam = _resolve_cam_or_exit(args.cam, db, config)
+                active_groups = get_date_cam_groups(db, dates=date_filter, cam_index=target_cam)
+                if args.failed:
+                    active_groups = filter_failed_groups(db, active_groups)
+                if args.reanalyze and db.reanalysis_blockers(active_groups, args.force_render):
+                    parser.error("所选范围包含已交付日期；重析请同时使用 --force-render（尚未重置任何数据）")
                 if not active_groups:
-                    console.print("[yellow]未在任务库中找到所选日期/机位对应的监控切片。[/yellow]")
+                    msg = (
+                        "[yellow]当前筛选条件下没有失败的日期机位组需要重试。[/yellow]"
+                        if args.failed
+                        else "[yellow]未在任务库中找到所选日期/机位对应的监控切片。[/yellow]"
+                    )
+                    console.print(msg)
                     return
 
+                if args.reanalyze and args.clean_temp:
+                    cleanup_temp_artifacts(clean_batches=True)
+                else:
+                    cleanup_temp_artifacts()
                 from src.hardware.monitor import get_monitor
-                from src.core.config import OUTPUT_DIR, uses_software_pipeline
+                from src.core.config import OUTPUT_DIR
                 monitor = get_monitor()
                 monitor.start()
 
-                dates_sorted = sorted(set(d for d, _ in active_groups))
-                camera_names = set()
-                for d, cam in active_groups:
-                    sample = db.first_source_path(d, cam)
-                    sample_dir = str(Path(sample).parent) if sample else ""
-                    camera_names.add(resolve_camera_ui_name(sample_dir, cam_index=cam, config=config))
-                cams_sorted = sorted(camera_names)
-                if len(active_groups) > 1:
-                    print_batch_startup_banner(
-                        total_groups=len(active_groups),
-                        date_range=(dates_sorted[0], dates_sorted[-1]),
-                        cameras=cams_sorted,
-                        output_dir=str(OUTPUT_DIR),
-                        device_info="CPU（预筛、精析与渲染）" if uses_software_pipeline(config) else None,
-                    )
-
-                batch_summary_list = []
-                ok_count, fail_count, skip_count = 0, 0, 0
-                stopped_reason = None
-
-                for d, cam in active_groups:
-                    already_completed = not args.force_render and db.is_render_completed(d, cam)
-                    if not already_completed and not check_disk_space(OUTPUT_DIR):
-                        stopped_reason = "LOW_DISK_SPACE"
-                        break
-                    if not already_completed and verified_input_dirs:
-                        bad_dir = check_input_storage(verified_input_dirs)
-                        if bad_dir is not None:
-                            logger.error("Batch stopped: INPUT_STORAGE_UNAVAILABLE (%s)", bad_dir)
-                            stopped_reason = "INPUT_STORAGE_UNAVAILABLE"
-                            break
-                    t0 = time.monotonic()
-                    try:
-                        ok = process_date_cam(
-                            db, d, cam,
-                            skip_render=skip_render,
-                            dashboard_enabled=dashboard_enabled,
-                            force_render=getattr(args, "force_render", False),
-                            config=config,
-                        )
-                    except MediaTerminationUnconfirmed:
-                        logger.exception("Batch stopped: MEDIA_TERMINATION_UNCONFIRMED")
-                        ok = False
-                        stopped_reason = "MEDIA_TERMINATION_UNCONFIRMED"
-                    except InputStorageUnavailable:
-                        logger.exception("Batch stopped: INPUT_STORAGE_UNAVAILABLE")
-                        ok = False
-                        stopped_reason = "INPUT_STORAGE_UNAVAILABLE"
-                    wall_s = time.monotonic() - t0
-                    if ok:
-                        if already_completed:
-                            skip_count += 1
-                        else:
-                            ok_count += 1
-                    else:
-                        fail_count += 1
-
-                    status = "SKIPPED" if ok and already_completed else ("SUCCESS" if ok else "FAILED")
-                    batch_summary_list.append(build_batch_summary_item(
-                        db, d, cam, OUTPUT_DIR, config, wall_s, status, skip_render=skip_render,
-                    ))
-                    try:
-                        FFmpegProcessRegistry.require_cleanups()
-                    except MediaTerminationUnconfirmed:
-                        logger.exception("Batch stopped: MEDIA_TERMINATION_UNCONFIRMED")
-                        stopped_reason = "MEDIA_TERMINATION_UNCONFIRMED"
-                    cleanup_resources()
-                    if stopped_reason:
-                        break
+                outcome = execute_date_cam_groups(
+                    db,
+                    active_groups,
+                    config=config,
+                    skip_render=skip_render,
+                    dashboard_enabled=dashboard_enabled,
+                    force_render=getattr(args, "force_render", False),
+                    verified_input_dirs=verified_input_dirs,
+                    output_dir=OUTPUT_DIR,
+                    process_fn=process_date_cam,
+                    reanalyze=args.reanalyze,
+                    disk_check_fn=check_disk_space,
+                    storage_check_fn=check_input_storage,
+                    cleanup_fn=cleanup_resources,
+                    summary_item_fn=build_batch_summary_item,
+                    banner_fn=print_batch_startup_banner,
+                    show_batch_banner_for_single=False,
+                    print_summary_table=False,
+                )
 
                 logging.shutdown()
 
+                summary_items = outcome["summary_items"]
                 if len(active_groups) > 1:
-                    print_batch_summary_table(batch_summary_list)
-                elif batch_summary_list:
-                    res_item = batch_summary_list[0]
+                    print_batch_summary_table(summary_items)
+                elif summary_items:
+                    res_item = summary_items[0]
                     status_color = "red" if res_item["status"] == "FAILED" else "green"
                     status_label = {"SUCCESS": "✔ 处理完成", "SKIPPED": "已交付跳过"}.get(res_item["status"], "✘ 处理失败")
                     console.print(f"[bold {status_color}]{status_label}: {res_item['date']} ({res_item['cam_name']})[/bold {status_color}]")
-                if stopped_reason:
-                    remaining = len(active_groups) - ok_count - fail_count - skip_count
-                    console.print(f"[yellow]流水线提前停止: {stopped_reason}，未处理={remaining}[/yellow]")
-                if fail_count or stopped_reason:
+                if outcome["stopped_reason"]:
+                    console.print(f"[yellow]流水线提前停止: {outcome['stopped_reason']}，未处理={outcome['remaining']}[/yellow]")
+                if outcome["failed"] or outcome["stopped_reason"]:
                     sys.exit(1)
             finally:
                 if monitor is not None:
@@ -350,7 +458,7 @@ def main():
                 db.close()
             return
 
-        # 8. 全量常规批处理 (run_pipeline)
+        # 11. 全量常规批处理 (run_pipeline)
         result = run_pipeline(skip_render=skip_render, input_dir=input_dirs, dashboard_enabled=dashboard_enabled,
                               force_render=args.force_render, config=config)
         console.print(f"[bold cyan]流水线总览:[/] 处理组合总数={result['total']}, 成功={result['ok']}, 失败={result['failed']}, 已交付跳过={result.get('skipped', 0)}, 未处理={result.get('remaining', 0)}")

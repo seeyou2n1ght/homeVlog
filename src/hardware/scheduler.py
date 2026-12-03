@@ -29,9 +29,9 @@ def _interrupted():
     return FFmpegProcessRegistry.is_interrupted()
 
 
-def _acquire_native(sem, timeout):
+def _acquire_native(sem, timeout, cancel_event=None):
     deadline = time.monotonic() + timeout
-    while not _interrupted():
+    while not _interrupted() and not (cancel_event and cancel_event.is_set()):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
@@ -50,7 +50,7 @@ class FileBudget:
         from collections import deque
         self.waiters = deque()
 
-    def acquire(self, timeout=30.0, weight=1):
+    def acquire(self, timeout=30.0, weight=1, *, cancel_event=None):
         if weight > self.limit:
             raise ValueError("Batch exceeds max_io_concurrency; reduce batch_max_files")
         with self.condition:
@@ -62,7 +62,7 @@ class FileBudget:
                 # Deferred cleanup holds Registry while releasing this budget.
                 # Query cancellation before acquiring its condition, never in
                 # the opposite order, so cancellation and recovery can finish.
-                if _interrupted():
+                if _interrupted() or (cancel_event and cancel_event.is_set()):
                     return False
                 with self.condition:
                     if self.waiters[0] is ticket and self.available >= weight:
@@ -92,15 +92,16 @@ class VideoLease:
         self.disk = None
         self.inputs = max(1, inputs)
 
-    def acquire(self, timeout=30.0):
+    def acquire(self, timeout=30.0, *, cancel_event=None):
         deadline = time.monotonic() + timeout
         self.resource_name = getattr(self.hardware, "resource_name", "video hardware")
-        if not _acquire_native(self.hardware, timeout):
+        if not _acquire_native(self.hardware, timeout, cancel_event):
             return False
         self.disk = get_disk_semaphore()
         self.resource_name = f"input I/O ({self.inputs} files)"
         try:
-            if self.disk.acquire(timeout=max(0, deadline-time.monotonic()), weight=self.inputs):
+            options = {"cancel_event": cancel_event} if cancel_event is not None else {}
+            if self.disk.acquire(timeout=max(0, deadline-time.monotonic()), weight=self.inputs, **options):
                 return True
         except BaseException:
             self.hardware.release()
@@ -162,6 +163,7 @@ def acquire_with_retry(
     sem: threading.Semaphore,
     timeout: float = 30.0,
     retries: int = 3,
+    *, cancel_event=None,
 ) -> bool:
     """带超时与重试的信号量获取（AGENTS.md 铁律：禁止无限阻塞的 acquire）。
 
@@ -178,14 +180,15 @@ def acquire_with_retry(
         False: 重试耗尽仍未获取，调用方应走各自的失败返回路径。
     """
     max_attempts = max(1, int(retries))
+    options = {"cancel_event": cancel_event} if cancel_event is not None else {}
     for attempt in range(1, max_attempts + 1):
-        if _interrupted():
+        if _interrupted() or (cancel_event and cancel_event.is_set()):
             return False
-        acquired = (sem.acquire(timeout=timeout) if isinstance(sem, (FileBudget, VideoLease))
-                    else _acquire_native(sem, timeout))
+        acquired = (sem.acquire(timeout=timeout, **options) if isinstance(sem, (FileBudget, VideoLease))
+                    else _acquire_native(sem, timeout, cancel_event))
         if acquired:
             return True
-        if _interrupted():
+        if _interrupted() or (cancel_event and cancel_event.is_set()):
             return False
         logger.warning(
             "semaphore acquire timeout: %s after %.1fs (attempt %d/%d)",
@@ -830,7 +833,7 @@ class DualEndedBatchQueue:
                 self._items.append(item)
             self._not_empty.notify()
 
-    def pop_heaviest(self, timeout: float = 0.5) -> RenderBatchItem | None:
+    def pop_heaviest(self, timeout: float = 0.5, *, preferred_batch: int | None = None) -> RenderBatchItem | None:
         """NVENC 消费入口：从队首取出动态时长最大的批次 (LPT)。"""
         with self._not_empty:
             deadline = time.monotonic() + timeout
@@ -839,6 +842,11 @@ class DualEndedBatchQueue:
                 if remaining <= 0:
                     return None
                 self._not_empty.wait(timeout=min(0.5, remaining))
+            if preferred_batch is not None:
+                for item in self._items:
+                    if item.b_idx == preferred_batch:
+                        self._items.remove(item)
+                        return item
             return self._items.popleft()
 
     def steal_lightest(self, max_dynamic_s: float, eligible_fn=None) -> RenderBatchItem | None:

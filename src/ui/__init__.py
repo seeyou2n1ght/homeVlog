@@ -10,6 +10,7 @@ from .cli import (
     parse_date_range,
     get_recent_dates,
     resolve_cli_dates,
+    resolve_cli_camera,
 )
 from .doctor import (
     run_system_doctor,

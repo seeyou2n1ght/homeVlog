@@ -143,15 +143,27 @@ def _normalize_source_path(raw_path: str) -> str:
         return os.path.abspath(text)
 
 
-def build_delivery_mapping(timeline, config):
+def build_delivery_mapping(timeline, config, rendered_batch_by_file=None):
     """Frame ranges of complete rendered segments on the shared batch clock."""
     from copy import deepcopy
+    from itertools import groupby
     from src.stages.timeline import partition_timeline_by_batches, normalize_file_timeline
     fps = float(config.get("output", {}).get("fps", 20))
     cursor, entries = 0, []
-    batches = partition_timeline_by_batches(deepcopy(timeline), batch_max_files=config.get("render", {}).get("batch_max_files", 1))
-    for batch_index, batch in enumerate(batches):
-        normalized = normalize_file_timeline(batch)
+    timeline = deepcopy(timeline)  # Normalization clips and merges segments in place.
+    if rendered_batch_by_file is None:
+        batches = enumerate(partition_timeline_by_batches(
+            timeline, batch_max_files=config.get("render", {}).get("batch_max_files", 1)))
+    else:
+        if {s.filepath for s in timeline} != set(rendered_batch_by_file):
+            raise ValueError("Delivery timeline sources differ from completed render batches")
+        batches = groupby(timeline, key=lambda seg: rendered_batch_by_file[seg.filepath])
+    previous_batch = -1
+    for batch_index, batch in batches:
+        if batch_index <= previous_batch:
+            raise ValueError("Delivery timeline order differs from completed render batches")
+        previous_batch = batch_index
+        normalized = normalize_file_timeline(list(batch))
         plans = compute_display_plans(normalized, **display_plan_options(config))
         for segment, (duration, _) in zip(normalized, plans):
             frames = round(duration * fps)
@@ -166,14 +178,14 @@ def build_delivery_mapping(timeline, config):
             "scope": "complete overlapping rendered segments, including context; not an exact source-window crop"}
 
 
-def bind_delivery_mapping(output_path, timeline, config):
+def bind_delivery_mapping(output_path, timeline, config, rendered_batch_by_file=None):
     """Do not offer inferred timestamps for old, mismatched or unprobeable media."""
     from fractions import Fraction
     import math
     import av
     from src.hardware.scheduler import acquire_with_retry, get_disk_semaphore
-    mapping = build_delivery_mapping(timeline, config)
     try:
+        mapping = build_delivery_mapping(timeline, config, rendered_batch_by_file)
         fps = mapping["fps"]
         if not math.isfinite(fps) or fps <= 0 or mapping["planned_frames"] <= 0:
             raise ValueError("Invalid planned frame clock")
@@ -359,12 +371,13 @@ def save_vlog_companion_assets(
     rows: list[dict] | None = None,
     *,
     media_metrics: dict[str, float] | None = None,
+    rendered_batch_by_file: dict[str, int] | None = None,
 ) -> bool:
     """生成交付资产；成功后可返回未舍入的媒体测量，供本次报告复用。"""
     try:
         rows = rows if rows is not None else db.get_all_file_tasks_for_date(date, cam_index)
         full_timeline = build_timeline_from_rows(rows, date, config=config, resolve_presence=False)
-        delivery_mapping = bind_delivery_mapping(output_path, full_timeline, config)
+        delivery_mapping = bind_delivery_mapping(output_path, full_timeline, config, rendered_batch_by_file)
         if delivery_mapping.get("status") != "AVAILABLE":
             logger.warning("Delivery frame clock validation failed for %s: %s", output_path,
                            delivery_mapping.get("reason", "mapping unavailable"))
@@ -467,6 +480,10 @@ def save_vlog_companion_assets(
         meta_tmp.replace(meta_path)
         if media_metrics is not None:
             media_metrics["duration_s"] = vlog_dur
+            media_metrics["size_bytes"] = vlog_size
+            clock_val = (delivery_mapping or {}).get("clock_validation") or {}
+            if "max_error_ticks" in clock_val:
+                media_metrics["max_clock_error_ticks"] = int(clock_val["max_error_ticks"])
         logger.info("Saved vlog companion assets: %s", ", ".join(
             p.name for p in (srt_path, meta_path) if p.exists()
         ))
