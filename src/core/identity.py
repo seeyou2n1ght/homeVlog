@@ -123,10 +123,15 @@ def processing_fingerprint(filepath: str | Path, config: dict) -> str:
         if getattr(exc, "winerror", None) not in (None, 2, 3):
             raise  # Windows also maps missing network shares to FileNotFoundError.
         model_identity = [str(model), None, None]
+    revision = "analysis-v7-prescreen-predecessor"
+    night_start, night_end = selected["presence"].get("night_hours", [23, 7])
+    # The former presence rule floored the hour and assumed a midnight crossing.
+    if night_start < night_end or night_start % 1 or night_end % 1:
+        revision = "analysis-v8-night-window"
     payload = [
         2,
         [source],
-        "analysis-v7-prescreen-predecessor",
+        revision,
         "analysis",
         0,
         {},

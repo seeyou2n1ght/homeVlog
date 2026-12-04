@@ -2564,6 +2564,7 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
                 }
                 if pre_audio is not None:
                     concat_kwargs["preencoded_audio"] = pre_audio
+                    concat_kwargs["output_fps"] = out_cfg.get("fps", 20)
                 if pre_durations is not None:
                     concat_kwargs["durations"] = pre_durations
                 ok = concat_output_files(batch_paths, candidate, **concat_kwargs)

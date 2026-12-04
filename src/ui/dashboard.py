@@ -218,7 +218,8 @@ def print_summary_card(
     mapping = m_data.get("delivery_mapping", {})
     clock = mapping.get("clock_validation", {})
     if mapping.get("status") == "AVAILABLE" and clock.get("method") == "packet_pts":
-        metric_table.add_row("交付时时钟", f"{clock['packets']:,} 个视频包 · 最大误差 {clock['max_error_ticks']} tick")
+        label = "实测最大误差" if "tolerance_ticks" in clock else "校验误差上限"
+        metric_table.add_row("交付时时钟", f"{clock['packets']:,} 个视频包 · {label} {clock['max_error_ticks']:g} tick")
     else:
         metric_table.add_row("交付时时钟", "无校验记录")
     if "unavailable_source_ranges" in m_data and "skipped_sources" in m_data:

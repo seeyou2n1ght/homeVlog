@@ -15,6 +15,7 @@ import av
 import cv2
 import numpy as np
 
+from src.algorithms.segment import is_night_hour
 from src.core.utils import parse_res, runtime_temp_dir
 from src.hardware.scheduler import acquire_with_retry, VideoLease
 from src.hardware.ffmpeg import (
@@ -481,9 +482,7 @@ class MotionDetector:
         presence = self.config.get("presence", {})
         if not presence.get("enabled", False):
             return False
-        start, end = presence.get("night_hours", [23, 7])
-        hour = (float(timestamp) % 86400.0) / 3600.0
-        return (start <= hour < end) if start < end else (hour >= start or hour < end)
+        return is_night_hour(timestamp, presence.get("night_hours", [23, 7]))
 
     def _call_audio_pipe(
         self, filepath: str, file_duration: float, cancel_event: threading.Event | None = None

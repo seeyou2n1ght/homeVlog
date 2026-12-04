@@ -3205,10 +3205,30 @@ def test_streaming_audio_preencoder_and_concat_fast_remux_and_fallback(tmp_path)
             timings=timings,
             audio_cfg=audio_cfg,
             preencoded_audio=m4a_path,
+            output_fps=20,
         )
     assert ok
     assert timings["preencoded_audio_used"] is True
     assert timings["preencoded_audio_fallback"] is False
+
+    # Both muxing paths must leave the index before the media data for progressive playback.
+    header = out.read_bytes()
+    assert 0 < header.index(b"moov") < header.index(b"mdat")
+
+    def force_small_index(args, **kwargs):
+        args = list(args)
+        if "-moov_size" in args:
+            args[args.index("-moov_size") + 1] = "32"
+        return run_ffmpeg(args, **kwargs)
+
+    fallback = tmp_path / "small_index.mp4"
+    with patch("src.stages.renderer.run_ffmpeg", side_effect=force_small_index) as mux:
+        assert concat_output_files(
+            [p for _, p in clips], fallback, faststart=True, durations=durs, timings=timings,
+            audio_cfg=audio_cfg, preencoded_audio=m4a_path, output_fps=20,
+        )
+    assert any("+faststart" in call.args[0] for call in mux.call_args_list)
+    assert timings["preencoded_audio_used"] and not timings["preencoded_audio_fallback"]
 
     def _video_hashes(path: Path):
         with av.open(str(path)) as c:

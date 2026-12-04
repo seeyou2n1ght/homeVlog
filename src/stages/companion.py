@@ -1,6 +1,7 @@
 """Vlog companion assets generator: .srt subtitles, .meta.json manifest, and perf dumping."""
 import json
 import logging
+import math
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -181,7 +182,6 @@ def build_delivery_mapping(timeline, config, rendered_batch_by_file=None):
 def bind_delivery_mapping(output_path, timeline, config, rendered_batch_by_file=None):
     """Do not offer inferred timestamps for old, mismatched or unprobeable media."""
     from fractions import Fraction
-    import math
     import av
     from src.hardware.scheduler import acquire_with_retry, get_disk_semaphore
     try:
@@ -217,12 +217,15 @@ def bind_delivery_mapping(output_path, timeline, config, rendered_batch_by_file=
                 origin = timestamps[0]
                 if not 0 <= origin <= step:
                     raise ValueError("Media frame clock origin exceeds one frame")
-                if step.denominator == 1:
-                    step_int = int(step)
-                    if any(abs(pts - (origin + index * step_int)) > 1 for index, pts in enumerate(timestamps)):
-                        raise ValueError("Media frame timestamps differ from planned clock")
-                elif any(abs(pts - (origin + index * step)) > 1 for index, pts in enumerate(timestamps)):
+                # Scale to integers once so fractional frame steps remain exact.
+                den, num = step.denominator, step.numerator
+                max_scaled_error = max(
+                    abs((pts - origin) * den - index * num)
+                    for index, pts in enumerate(timestamps)
+                )
+                if max_scaled_error > den:
                     raise ValueError("Media frame timestamps differ from planned clock")
+                max_error_ticks = max_scaled_error / den
                 stream_dur = getattr(stream, "duration", None)
                 container_dur = getattr(container, "duration", None)
                 probed_dur = (
@@ -236,7 +239,8 @@ def bind_delivery_mapping(output_path, timeline, config, rendered_batch_by_file=
         if (before.st_size, before.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
             raise ValueError("Media identity changed during frame clock verification")
         mapping["clock_validation"] = {"method": "packet_pts", "packets": frames,
-                                       "origin_s": float(origin * time_base), "max_error_ticks": 1}
+                                       "origin_s": float(origin * time_base), "tolerance_ticks": 1,
+                                       "max_error_ticks": max_error_ticks}
         media_identity = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
                           "frames": frames, "fps": fps}
         if probed_dur > 0:
@@ -483,7 +487,7 @@ def save_vlog_companion_assets(
             media_metrics["size_bytes"] = vlog_size
             clock_val = (delivery_mapping or {}).get("clock_validation") or {}
             if "max_error_ticks" in clock_val:
-                media_metrics["max_clock_error_ticks"] = int(clock_val["max_error_ticks"])
+                media_metrics["max_clock_error_ticks"] = math.ceil(clock_val["max_error_ticks"])
         logger.info("Saved vlog companion assets: %s", ", ".join(
             p.name for p in (srt_path, meta_path) if p.exists()
         ))

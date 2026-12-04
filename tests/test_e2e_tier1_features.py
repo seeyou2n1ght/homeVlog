@@ -908,7 +908,7 @@ def test_t1_f13_02_zero_clock_drift_across_all_frames(tmp_path, mock_config):
     )
     mapping = bind_delivery_mapping(clip, [seg], mock_config)
     assert mapping["status"] == "AVAILABLE"
-    assert mapping["clock_validation"]["max_error_ticks"] <= 1
+    assert mapping["clock_validation"]["max_error_ticks"] == 0
 
 
 def test_t1_f13_03_audio_video_duration_synchrony(tmp_path):

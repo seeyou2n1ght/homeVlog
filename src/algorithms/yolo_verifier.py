@@ -7,6 +7,8 @@ from typing import Any
 
 import numpy as np
 
+from src.algorithms.segment import is_night_hour
+
 logger = logging.getLogger("homevlog")
 
 _UINT8_BIN_VALUES = np.arange(256, dtype=np.float64)
@@ -320,10 +322,7 @@ class YoloVerifier:
                 if is_stationary_human:
                     cfg = getattr(self, "config", None) or {}
                     pres_cfg = cfg.get("presence", {})
-                    night_hours = tuple(pres_cfg.get("night_hours", [23, 7]))
-                    hour = (seg.start_time % 86400) / 3600
-                    is_seg_night = (night_hours[0] <= hour < night_hours[1] if night_hours[0] < night_hours[1]
-                                    else hour >= night_hours[0] or hour < night_hours[1])
+                    is_seg_night = is_night_hour(seg.start_time, pres_cfg.get("night_hours", [23, 7]))
                     if is_seg_night and pres_cfg.get("night_stationary_enabled", True):
                         seg.state = "NIGHT_STATIONARY"
                     else:
@@ -340,10 +339,7 @@ class YoloVerifier:
                 cfg = getattr(self, "config", None) or {}
                 micro_cfg = cfg.get("micro_motion", {})
                 pres_cfg = cfg.get("presence", {})
-                night_hours = tuple(pres_cfg.get("night_hours", [23, 7]))
-                hour = (seg.start_time % 86400) / 3600
-                is_seg_night = (night_hours[0] <= hour < night_hours[1] if night_hours[0] < night_hours[1]
-                                else hour >= night_hours[0] or hour < night_hours[1])
+                is_seg_night = is_night_hour(seg.start_time, pres_cfg.get("night_hours", [23, 7]))
                 if "energy_threshold" in micro_cfg:
                     micro_thresh = float(micro_cfg["energy_threshold"])
                 elif is_seg_night and "night_energy_threshold" in micro_cfg:

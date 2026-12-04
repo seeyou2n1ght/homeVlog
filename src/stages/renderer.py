@@ -2028,6 +2028,7 @@ def concat_output_files(
     timings: dict | None = None,
     audio_cfg: dict | None = None,
     preencoded_audio: Path | None = None,
+    output_fps: float | None = None,
 ) -> bool:
     from src.hardware.render_cache import valid_video
     if timings is not None:
@@ -2105,7 +2106,14 @@ def concat_output_files(
                     "-c:v", "copy", "-c:a", "copy",
                 ]
                 if faststart:
-                    cmd.extend(["-movflags", "+faststart"])
+                    # The continuous AAC track is produced at 48 kHz (1024 samples per packet).
+                    # Reserve its index alongside the video's to avoid relocating the whole mdat.
+                    reserve = (65536 + 32 * round(sum(durations) * (output_fps + 48000 / 1024))
+                               if output_fps else 0)
+                    if 0 < reserve < 2**31:
+                        cmd.extend(["-moov_size", str(reserve)])
+                    else:
+                        cmd.extend(["-movflags", "+faststart"])
                 cmd.append(str(temporary))
             else:
                 cmd = _build_full_concat_cmd()
@@ -2142,6 +2150,12 @@ def concat_output_files(
             return True, err_text, val
 
         ok_attempt, stderr, _ = _execute_and_validate(cmd)
+        if not ok_attempt and "-moov_size" in cmd and "reserved_moov_size is too small" in stderr:
+            logger.warning("MP4 index exceeded reserved space; relocating index with faststart")
+            temporary.unlink(missing_ok=True)
+            pos = cmd.index("-moov_size")
+            cmd[pos:pos + 2] = ["-movflags", "+faststart"]
+            ok_attempt, stderr, _ = _execute_and_validate(cmd)
         if not ok_attempt and use_preencoded:
             logger.warning(
                 "Pre-encoded audio concat failed at %s; retrying full audio re-encode concat",

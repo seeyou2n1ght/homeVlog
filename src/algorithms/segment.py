@@ -2,6 +2,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 
+def is_night_hour(timestamp: float, hours) -> bool:
+    start, end = hours
+    hour = (timestamp % 86400) / 3600
+    return start <= hour < end if start < end else hour >= start or hour < end
+
+
 class SegmentState(StrEnum):
     """Canonical domain states for video timeline segments."""
     DYNAMIC = "DYNAMIC"
@@ -275,12 +281,7 @@ def refine_activity_segments(segments: list[Segment], labels: list[dict], config
     seg_cfg = config.get("segment", {})
     presence = config.get("presence", {})
     micro_cfg = config.get("micro_motion", {})
-    night_start, night_end = presence.get("night_hours", [23, 7])
-
-    def is_night(t):
-        hour = (t % 86400) / 3600
-        return (night_start <= hour < night_end if night_start < night_end
-                else hour >= night_start or hour < night_end)
+    night_hours = presence.get("night_hours", [23, 7])
 
     def confirmed(seg):
         return (seg.state in ("DYNAMIC", "PRESENCE", "NIGHT_STATIONARY")
@@ -302,7 +303,7 @@ def refine_activity_segments(segments: list[Segment], labels: list[dict], config
 
     for i, label in enumerate(labels[:-1]):
         t_curr = times[i]
-        night = is_night(t_curr)
+        night = is_night_hour(t_curr, night_hours)
         audio = bool(label.get("is_audio_active"))
         e = energies[i]
         max_cell_e = float(label.get("max_cell_energy", 0.0))
@@ -405,14 +406,14 @@ def refine_activity_segments(segments: list[Segment], labels: list[dict], config
             if state == "DYNAMIC" and "YOLO_NEGATIVE" in (parent.review_reason or ""):
                 if parent.state == "MICRO_MOTION":
                     state = "MICRO_MOTION"
-                elif not is_night(start):
+                elif not is_night_hour(start, night_hours):
                     day_high = float(micro_cfg.get("day_energy_threshold", micro_cfg.get("energy_threshold", 16.0)))
                     if seg_max_e < day_high * 1.5:
                         state = "MICRO_MOTION"
             if state is None:
                 if has_uncertain_yolo_evidence(parent):
                     state = parent.state
-                elif is_night(start) and presence.get("night_stationary_enabled", True):
+                elif is_night_hour(start, night_hours) and presence.get("night_stationary_enabled", True):
                     state = "NIGHT_STATIONARY"
                 elif confirmed(parent) and presence.get("enabled", True):
                     state = "PRESENCE"
@@ -894,8 +895,7 @@ def resolve_presence_segments(
                 # 判定是否属于夜间睡眠或长时静止驻留：
                 # 1. 若两侧均为高置信度显性动态活动（如日常走动/陪护），说明人处于真实互动停顿，维持 PRESENCE；
                 # 2. 若落入夜间窗口（默认 23:00~07:00）或全天低能量长时静止（>= min_stationary_duration_s），判定为熟睡静止 NIGHT_STATIONARY。
-                hr = int((cur.start_time % 86400) // 3600)
-                is_night = (hr >= night_hours[0] or hr < night_hours[1])
+                is_night = is_night_hour(cur.start_time, night_hours)
                 is_active_flank = (
                     prev_seg.state == "DYNAMIC" and next_seg.state == "DYNAMIC"
                     and prev_seg.avg_confidence >= 0.5 and next_seg.avg_confidence >= 0.5

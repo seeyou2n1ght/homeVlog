@@ -791,6 +791,18 @@ class TestRecognitionAccuracyFixes:
         assert any(s.state == "DYNAMIC_AUDIO" for s in refined)
         assert not any(s.state == "DYNAMIC" for s in refined)
 
+    def test_same_day_night_window_classifies_only_inside_interval(self):
+        from src.algorithms.segment import Segment, resolve_presence_segments
+
+        for hour, expected in [(0, "PRESENCE"), (1, "NIGHT_STATIONARY"), (5, "PRESENCE"), (12, "PRESENCE")]:
+            t = hour * 3600
+            segments = [
+                Segment(t - 10, t, "DYNAMIC", "clip.mp4", avg_confidence=0.75),
+                Segment(t, t + 30, "STATIC", "clip.mp4"),
+                Segment(t + 30, t + 40, "PRESENCE", "clip.mp4", avg_confidence=0.7),
+            ]
+            assert resolve_presence_segments(segments, night_hours=(1, 5))[1].state == expected
+
     def test_resolve_presence_requires_real_confidence_and_never_invents_035(self):
         from src.algorithms.segment import Segment, resolve_presence_segments
 
