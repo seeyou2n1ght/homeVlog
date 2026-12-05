@@ -1,32 +1,8 @@
 # HomeVlog Architecture Decisions
 
-本文档记录 HomeVlog 中需要跨会话长期保留的架构与工程决策。
+本文记录架构决策、采用或否决方案的原因及其替代关系。ADR 0082 确定了纯命令行产品边界，人工审核工作台、主动学习和人工标签覆盖已退出生产流程。
 
-它回答：
-
-> 为什么系统采用当前设计，以及哪些替代方案已经被验证、否决或替代。
-
-当前有效架构事实以以下文档为准：
-
-```text
-docs/ARCHITECTURE.md
-```
-
-性能测试过程、硬件基准和生产遥测以：
-
-```text
-docs/PROGRESS.md
-```
-
-和：
-
-```text
-docs/ARCHITECTURE.md
-```
-
-为准。
-
-ADR记录决策历史，不应被当作当前实现说明书。当前产品边界以ADR0076为准：训练/目标框、基准管理、交互调参、旧原型及历史实验观察适配已退役；涉及这些功能的旧Accepted段落仅保留历史，相关恢复/人工审核/身份校验等共享合同继续有效。
+当前实现见[架构](ARCHITECTURE.md)，硬件基线、运行条件和性能对照见[性能记录](BENCHMARK.md)。
 
 ---
 
@@ -884,9 +860,8 @@ end-to-end pipeline makespan
 
 ## Consequences
 
-- **P0 致命漏检彻底归零**：`20260320` 实测审计中，高危静态切片 P0 漏检从 44 起骤降至 0 起，最终裁决正式转为 `PASS_SAFE_TO_DELETE`（允许安全删除原素材）。
-- **成片时长严格受控**：加固后全天展示时长从 18,193s (5.05h) 微调至 20,508s (5.70h)，增幅仅为 +12.73% (+38.6 分钟)，完美落在 5%~15% 预设控温区间内。
-- **用户信心保障**：建立起“自动化分层超敏审计套件（如 `scripts/audit_multiday_backtest.py` 与回测套件）”，提供客观量化数据支撑物理删除决策。
+- 在 `20260320` 当时审计的高危静态切片中，改动前记录了 44 起 P0 漏检，改动后记录为 0。当时的 `PASS_SAFE_TO_DELETE` 判定仅适用于该次审计样本。关键帧采样仍可能漏掉短事件，原片是复核依据。
+- 当天展示时长从 18,193 秒增加至 20,508 秒，增加约 38.6 分钟（12.73%）。
 
 ---
 
@@ -980,45 +955,6 @@ end-to-end pipeline makespan
 
 ---
 
-# 18. Current Decision Hierarchy
-
-当前几个调度 ADR 的关系为：
-
-```text
-ADR 0005
-Central resource control
-        │
-        ▼
-ADR 0007
-NVENC / NVDEC resource separation
-        │
-        ▼
-ADR 0008
-NVENC + QSV heterogeneous rendering
-        │
-        ▼
-ADR 0009
-Cost-aware dual-ended work stealing
-        │
-        ▼
-ADR 0010
-Pipeline-aware SJF + elastic stealing
-```
-
-它们不是五套独立调度模型。
-
-后续 ADR 在保留前序有效原则的基础上继续演进。
-
-当前实现应以：
-
-```text
-docs/ARCHITECTURE.md
-```
-
-描述的最终状态为准。
-
----
-
 # 14. When to Create a New ADR
 
 以下变化通常需要新 ADR：
@@ -1029,7 +965,6 @@ docs/ARCHITECTURE.md
 - Timeline 语义变化；
 - 持久化模型变化；
 - Failure / Retry / Resume 语义变化；
-- Human Feedback 优先级变化；
 - 跨硬件编码或合并策略变化；
 - 引入影响多个模块的新基础抽象；
 - 推翻已有 Accepted ADR 的核心假设。
@@ -1066,64 +1001,9 @@ docs/ARCHITECTURE.md
 
 ---
 
-# 15. ADR Writing Template
-
-新增 ADR 使用以下结构：
-
-```markdown
-# ADR xxxx — Title
-
-**Status:** Proposed | Accepted | Superseded | Deprecated | Rejected
-**Date:** YYYY-MM
-**Supersedes:** ADR xxxx
-**Superseded by:** ADR xxxx
-
-## Context
-
-需要解决什么问题？
-
-为什么现有设计不足？
-
-哪些事实或约束驱动这个决策？
-
-## Decision
-
-决定采用什么设计？
-
-只记录稳定的设计原则。
-
-避免把临时参数调优写成架构原则。
-
-## Alternatives
-
-评估过哪些主要替代方案？
-
-为什么没有选择？
-
-## Consequences
-
-### Positive
-
-带来哪些长期收益？
-
-### Negative
-
-增加哪些复杂度、约束或维护成本？
-
-## Evidence
-
-相关 Benchmark、生产遥测、Issue 或实验在哪里？
-
-## Revisit When
-
-什么条件变化时需要重新评估本 ADR？
-```
-
----
-
 # 16. Maintenance Rules
 
-ADR 应保持历史真实性。
+ADR 应记录决策原因、比较过的方案、证据和需要重新评估的条件，并保留当时的背景。
 
 不要因为当前实现发生变化而直接重写旧 ADR，使其看起来像当初就做出了今天的设计。
 
@@ -1137,13 +1017,7 @@ old decision
 
 如果只是补充背景、修正事实错误或添加交叉引用，可以编辑已有 ADR。
 
-性能指标应尽量引用：
-
-```text
-docs/PROGRESS.md
-```
-
-而不是在多个 ADR 中复制同一组生产数字。
+性能对照统一引用[性能记录](BENCHMARK.md)。
 
 ---
 

@@ -706,54 +706,18 @@ class TestPipelineDeviceLeasingReentry:
         assert detector.decode_gpu == "cuda"
 
 
-# ============================================================================
-# Regression Suite: Minor Findings 2, 3, 4 (Audio Timeout, Start Offset, PTS)
-# ============================================================================
+@pytest.mark.parametrize("duration, expected_wait", [(10, 135), (600, 315), (3300, 915)])
+def test_audio_join_timeout_scales_dynamically_with_file_duration(duration, expected_wait):
+    from threading import Event, Thread
+    from unittest.mock import Mock
 
-def test_extract_keyframe_pts_handles_null_pts_and_dts_fallback():
-    """Verify _extract_keyframe_pts tolerates packets with None PTS and falls back to DTS or extrapolation."""
-    from unittest.mock import MagicMock, patch
-
-    class MockPacket:
-        def __init__(self, is_key, pts, dts):
-            self.is_keyframe = is_key
-            self.pts = pts
-            self.dts = dts
-
-    mock_stream = MagicMock()
-    mock_stream.time_base = 1.0 / 1000.0
-    mock_stream.duration = 10000
-
-    packets = [
-        MockPacket(True, None, 1000),      # PTS None, DTS 1000 -> 1.0s
-        MockPacket(False, 2000, 2000),     # Non-keyframe -> skipped
-        MockPacket(True, None, None),      # PTS None, DTS None -> extrapolate 1.0 + 3.0 = 4.0s
-        MockPacket(True, 8000, 8000),      # Normal keyframe -> 8.0s
-    ]
-
-    mock_container = MagicMock()
-    mock_container.streams.video = [mock_stream]
-    mock_container.demux.return_value = packets
-    mock_container.duration = 10000
-
-    detector = MotionDetector({"detection": {"iframe_prescreen_enabled": True}})
-
-    with patch("av.open") as mock_open:
-        mock_open.return_value.__enter__.return_value = mock_container
-        pts_list, duration, avg_gop, max_gop = detector._extract_keyframe_pts("dummy.mp4")
-
-    assert pts_list == [1.0, 4.0, 8.0]
-    assert duration == 10.0
-    assert avg_gop > 0.0
-    assert max_gop >= avg_gop
-
-
-def test_audio_join_timeout_scales_dynamically_with_file_duration():
-    """Verify audio thread join timeout scales with file duration and guards against timeouts."""
-    assert max(60.0, min(10.0 * 0.5, 300.0)) == 60.0
-    assert max(60.0, min(60.0 * 0.5, 300.0)) == 60.0
-    assert max(60.0, min(300.0 * 0.5, 300.0)) == 150.0
-    assert max(60.0, min(3300.0 * 0.5, 300.0)) == 300.0
+    reader = Mock(spec=Thread)
+    reader.is_alive.return_value = False
+    features = np.zeros(1)
+    detector = MotionDetector({}, decode_gpu="cpu")
+    result = detector._join_audio_reader(reader, [features], Event(), duration, "clip.mp4")
+    reader.join.assert_called_once_with(timeout=expected_wait)
+    assert result is features
 
 
 def test_window_trace_night_mode_safe_without_prior_analyze():

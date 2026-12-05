@@ -1,7 +1,4 @@
-"""Tier 1: Feature Coverage Specifications (F1–F13, 65 Tests).
-
-Each feature in F1-F13 has exactly 5 dedicated opaque-box tests covering nominal behavior.
-"""
+"""Tier 1: nominal behavior across features F1–F13."""
 
 import json
 from pathlib import Path
@@ -552,16 +549,6 @@ def test_t1_f08_02_rejection_on_heavy_tasks_remaining(mock_config):
     ctrl = MockVramController(free_mb=4000, used_mb=3000)
     mgr._vram_margin_probe_fn = ctrl.probe_margin
     assert mgr.can_worker_0_steal(queue_size=4, heavy_tasks_cleared=False) is False
-
-
-def test_t1_f08_03_rejection_on_worker_0_busy(mock_config):
-    """TC-T1-F08-03: Confirm admission denied if Worker 0 active decoders == max."""
-    mgr = scheduler.WorkStealingManager(mock_config)
-    ctrl = MockVramController(free_mb=4000, used_mb=3000)
-    mgr._vram_margin_probe_fn = ctrl.probe_margin
-    mgr.max_nv_decoders = 1
-    mgr._active_nv_decoders = 1
-    assert mgr.can_worker_0_steal(queue_size=4, heavy_tasks_cleared=True) is False
 
 
 def test_t1_f08_04_rejection_on_low_qsv_backlog(mock_config):

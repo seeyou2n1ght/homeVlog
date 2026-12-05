@@ -1024,7 +1024,7 @@ HomeVlog 的性能调优与资源限额锚定在标准生产硬件拓扑：
 2. 执行对应验证；
 3. 更新本文档中的当前架构；
 4. 在 `docs/DECISIONS.md` 记录设计决策与原因；
-5. 如存在性能影响，在 `docs/PROGRESS.md` 更新基线结果与实测矩阵。
+5. 如取得新的性能证据，在 [BENCHMARK.md](BENCHMARK.md) 记录负载、对照条件和实测结果。
 
 ---
 
@@ -1068,32 +1068,6 @@ HomeVlog 的性能调优与资源限额锚定在标准生产硬件拓扑：
 - 是否引入只存在于运行时内存中的关键跨会话状态？
 
 ---
-
-# 22. Related Documents
-
-```text
-AGENTS.md
-```
-
-Agent 工作方式、任务生命周期与文档路由。
-
-```text
-docs/PROGRESS.md
-```
-
-当前项目状态、最新生产遥测基线 (Multi-Day Telemetry) 与已知问题。
-
-```text
-docs/DECISIONS.md
-```
-
-架构决策历史 (ADRs) 及其背景、替代方案和演进关系。
-
-```text
-docs/TESTING.md
-```
-
-测试策略、验证命令、硬件测试规范与质量验收基线。
 
 # Agent guidance: metadata changes
 

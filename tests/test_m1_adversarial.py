@@ -189,9 +189,6 @@ class TestFallbackSafeguardsStress:
         }
         detector = MotionDetector(cfg)
 
-        pts_list, dur, avg_gop, max_gop = detector._extract_keyframe_pts(str(video_path))
-        assert avg_gop > 8.0, f"Expected avg_gop > 8.0, got {avg_gop}"
-
         with patch.object(detector, "_fallback_full_decode", wraps=detector._fallback_full_decode) as spy_fallback:
             labels, yolo_buf = detector.analyze(str(video_path), file_duration=24.0, duration_verified=True, has_audio=0)
 
@@ -210,8 +207,7 @@ class TestFallbackSafeguardsStress:
         coarse_records = [(0.0, 0.1, 0.1), (1.0, 0.1, 0.1), (18.0, 0.1, 0.1)]
         meta = {"complete": True, "keyframes": 3, "avg_gop_s": 6.0, "max_gop_s": 17.0}
 
-        with patch.object(detector, "_extract_keyframe_pts", return_value=([0.0, 1.0, 18.0], 18.0, 6.0, 17.0)), \
-             patch.object(detector, "_scan_keyframes_coarse", return_value=(coarse_records, meta)), \
+        with patch.object(detector, "_scan_keyframes_coarse", return_value=(coarse_records, meta)), \
              patch.object(detector, "_fallback_full_decode", return_value=([{"time": 0.0}, {"time": 18.0}], {})) as mock_fallback:
 
             labels, yolo_buf = detector.analyze("irregular_gop.mp4", file_duration=18.0, duration_verified=True, has_audio=0)
@@ -226,8 +222,7 @@ class TestFallbackSafeguardsStress:
         coarse_records = [(0.0, 0.1, 0.1)]
         meta = {"complete": True, "keyframes": 1, "avg_gop_s": 3.0, "max_gop_s": 3.0}
 
-        with patch.object(detector, "_extract_keyframe_pts", return_value=([0.0], 10.0, 10.0, 10.0)), \
-             patch.object(detector, "_scan_keyframes_coarse", return_value=(coarse_records, meta)), \
+        with patch.object(detector, "_scan_keyframes_coarse", return_value=(coarse_records, meta)), \
              patch.object(detector, "_fallback_full_decode", return_value=([{"time": 0.0}, {"time": 10.0}], {})) as mock_fallback:
 
             labels, yolo_buf = detector.analyze("one_keyframe.mp4", file_duration=10.0, duration_verified=True, has_audio=0)
@@ -314,8 +309,8 @@ class TestHardwareFallbackAndSemaphoreSafety:
 
         box = {"target_sem": None}
         orig_build = detector._build_coarse_scan_cmd
-        def fake_build(filepath, decode_gpu):
-            cmd, sem = orig_build(filepath, decode_gpu)
+        def fake_build(filepath, decode_gpu, file_duration):
+            cmd, sem = orig_build(filepath, decode_gpu, file_duration=file_duration)
             box["target_sem"] = sem
             return cmd, sem
 
@@ -414,19 +409,6 @@ class TestHardwareFallbackAndSemaphoreSafety:
         assert disk.available == init_avail, f"Semaphore leak! Initial: {init_avail}, Final: {disk.available}"
         if box["window_proc"]:
             assert FFmpegProcessRegistry.has_exited(box["window_proc"]) is True
-
-    def test_extract_keyframe_pts_exception_releases_disk_semaphore(self):
-        """Stress Test 3.4: Container parsing exception in _extract_keyframe_pts guarantees disk semaphore release."""
-        cfg = {"detection": {"iframe_prescreen_enabled": True}, "hardware": {"device": "cpu"}}
-        detector = MotionDetector(cfg)
-        disk = get_disk_semaphore()
-        init_avail = disk.available
-
-        with patch("av.open", side_effect=RuntimeError("Corrupt media container header")):
-            with pytest.raises(RuntimeError, match="Corrupt media container header"):
-                detector._extract_keyframe_pts("corrupted_sample.mp4")
-
-        assert disk.available == init_avail, f"Disk semaphore leak in _extract_keyframe_pts! Init={init_avail}, Final={disk.available}"
 
 
 class TestZeroDecodeFastPathStress:
@@ -531,8 +513,7 @@ class TestZeroDecodeFastPathStress:
             coarse_records.append((float(t), 1.599, 3.599))
         meta = {"complete": True, "keyframes": len(coarse_records), "avg_gop_s": 3.0, "max_gop_s": 3.0}
 
-        with patch.object(detector, "_extract_keyframe_pts", return_value=([float(t) for t in range(0, 31, 3)], 30.0, 3.0, 3.0)), \
-             patch.object(detector, "_scan_keyframes_coarse", return_value=(coarse_records, meta)), \
+        with patch.object(detector, "_scan_keyframes_coarse", return_value=(coarse_records, meta)), \
              patch.object(detector, "_decode_file_window") as mock_win, \
              patch.object(detector, "_fallback_full_decode") as mock_fallback:
 

@@ -116,17 +116,14 @@ def test_t2_f02_02_ultra_sparse_keyframes_gop_300(tmp_path, mock_config):
     assert len(trace) == 1  # Only 1 keyframe at index 0
 
 
-def test_t2_f02_03_variable_frame_rate_pts_normalization(tmp_path, mock_config):
-    """TC-T2-F02-03: Timestamps demuxed from container are strictly monotonic."""
-    clip = tmp_path / "vfr_sample.mp4"
-    create_synthetic_clip(clip, scene="motion", duration_s=4.0, fps=20, gop_size=20)
+def test_t2_f02_03_coarse_scan_reports_keyframe_times(tmp_path, mock_config):
+    """The single-pass scan reports presentation times for the frames it decoded."""
+    clip = tmp_path / "keyframes.mp4"
+    create_synthetic_clip(clip, scene="static", duration_s=4.0, fps=20, gop_size=20)
     detector = MotionDetector(mock_config, decode_gpu="cpu")
-    pts_list, duration, avg_gop, max_gop = detector._extract_keyframe_pts(str(clip))
-    assert len(pts_list) >= 2
-    for a, b in zip(pts_list, pts_list[1:]):
-        assert b > a, f"Non-monotonic keyframe PTS: {a} -> {b}"
-    assert duration == pytest.approx(4.0, abs=0.2)
-    assert avg_gop > 0
+    records, meta = detector._scan_keyframes_coarse(str(clip), file_duration=4.0, decode_gpu="cpu")
+    assert meta["complete"]
+    assert [record.pts for record in records] == pytest.approx([0.0, 1.0, 2.0, 3.0])
 
 
 def test_t2_f02_04_saturated_full_frame_flash_illumination_spike(tmp_path, mock_config):
@@ -330,10 +327,13 @@ def test_t2_f05_03_corrupted_container_header_unparseable_gop(tmp_path, mock_con
     clip = tmp_path / "corrupt_header.mp4"
     create_corrupted_clip(clip, corruption_type="garbage")
     detector = MotionDetector(mock_config, decode_gpu="cpu")
-    records, meta = detector._scan_keyframes_coarse(str(clip), file_duration=10.0)
+    disk = scheduler.get_disk_semaphore()
+    initial_slots = disk.available
+    records, meta = detector._scan_keyframes_coarse(str(clip), file_duration=10.0, decode_gpu="cpu")
     assert len(records) == 0
     assert meta.get("complete") is False
     assert meta.get("reason") in ("DEMUX_FAILED", "INSUFFICIENT_FRAMES")
+    assert disk.available == initial_slots
     assert_resource_hygiene()
 
 

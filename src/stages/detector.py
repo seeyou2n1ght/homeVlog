@@ -1107,52 +1107,6 @@ class MotionDetector:
 
     # ---- R1: I-Frame 关键帧跳帧预筛选与局部精析 (Tier 1 & Tier 2) ----
 
-    def _extract_keyframe_pts(self, filepath: str) -> tuple[list[float], float, float, float]:
-        """Pre-extract exact keyframe PTS timestamps, container duration, avg GOP, and max GOP.
-        
-        Uses PyAV container.demux() without video decoding (0.2s - 1.5s over SMB).
-        Returns (pts_list, duration, avg_gop, max_gop).
-        """
-        from src.hardware.scheduler import get_disk_semaphore
-        disk = get_disk_semaphore()
-        if not acquire_with_retry(disk, timeout=30.0, retries=6):
-            raise TimeoutError(f"I/O semaphore timeout probing keyframes for {filepath}")
-        try:
-            with av.open(str(filepath), timeout=30.0) as container:
-                if not container.streams.video:
-                    raise ValueError(f"No video stream in {filepath}")
-                stream = container.streams.video[0]
-                tb = float(stream.time_base) if stream.time_base is not None else (1.0 / 30.0)
-                pts_list: list[float] = []
-                for p in container.demux(stream):
-                    if not p.is_keyframe:
-                        continue
-                    raw_ts = p.pts if p.pts is not None else p.dts
-                    if raw_ts is not None:
-                        pts = max(0.0, float(raw_ts * tb))
-                    elif pts_list:
-                        pts = pts_list[-1] + 3.0
-                    else:
-                        pts = 0.0
-                    pts_list.append(pts)
-
-                duration = (
-                    float(stream.duration * tb) if (stream.duration is not None and stream.duration > 0)
-                    else (float(container.duration or 0) / av.time_base if container.duration else 0.0)
-                )
-                if not pts_list:
-                    return [], duration, 0.0, 0.0
-
-                if duration <= 0.0:
-                    duration = pts_list[-1] + 3.0
-
-                gops = [b - a for a, b in zip(pts_list, pts_list[1:]) if b >= a]
-                avg_gop = max(0.1, duration / max(1, len(pts_list)))
-                max_gop = max(gops) if gops else avg_gop
-                return pts_list, duration, avg_gop, max_gop
-        finally:
-            disk.release()
-
     def _build_coarse_scan_cmd(
         self, filepath: str, decode_gpu: str, file_duration: float = 0.0
     ) -> tuple[list[str], object]:
@@ -1213,17 +1167,13 @@ class MotionDetector:
         self,
         filepath: str,
         file_duration: float = 0.0,
-        keyframe_pts: list[float] | None = None,
         decode_gpu: str = "cuda",
     ) -> tuple[list[KeyframeRecord], dict]:
         """Tier 1: Read only keyframes, extract PTS, calculate motion energy, EMA background update,
         and 8x8 spatial grid cell max energy in-memory.
         """
         FFmpegProcessRegistry.reap_cleanups()
-        try:
-            cmd, io_sem = self._build_coarse_scan_cmd(filepath, decode_gpu, file_duration=file_duration)
-        except TypeError:
-            cmd, io_sem = self._build_coarse_scan_cmd(filepath, decode_gpu)
+        cmd, io_sem = self._build_coarse_scan_cmd(filepath, decode_gpu, file_duration=file_duration)
 
         if not acquire_with_retry(io_sem, timeout=30.0, retries=6):
             logger.warning("Semaphore acquire timeout for coarse scan of %s", Path(filepath).name)
@@ -1272,8 +1222,7 @@ class MotionDetector:
                 # showinfo emits its indexed timestamp before forwarding each frame to stdout.
                 def timed_rois():
                     nonlocal scan_error
-                    pts = (enumerate(keyframe_pts) if keyframe_pts is not None
-                           else _showinfo_timestamps(timestamps))
+                    pts = _showinfo_timestamps(timestamps)
                     for index, raw in enumerate(iter(lambda: proc.stdout.read(frame_size), b"")):
                         if len(raw) != frame_size:
                             scan_error = "PARTIAL_FRAME"
@@ -1883,7 +1832,7 @@ class MotionDetector:
         try:
             with self._acquire_device_lease() as device:
                 records, coarse_meta = self._scan_keyframes_coarse(
-                    filepath, file_duration, keyframe_pts=None, decode_gpu=device
+                    filepath, file_duration, decode_gpu=device
                 )
         except (MemoryError, MediaTerminationUnconfirmed):
             scan_aborted = True

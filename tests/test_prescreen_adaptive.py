@@ -1,6 +1,6 @@
 """tests/test_prescreen_adaptive.py
 
-验证预筛选阶段自适应动态阈值、4x4网格空间集中度算子、时间邻域先验保护
+验证预筛选阶段自适应动态阈值、网格空间集中度、时间邻域先验保护
 以及纯预筛决策的行为。
 """
 
@@ -11,7 +11,6 @@ import pytest
 
 from src.stages.prescreen import (
     _calc_dynamic_threshold,
-    _calc_spatial_concentration,
     _prescreen_keyframes,
     prescreen_file,
 )
@@ -408,21 +407,6 @@ def test_deferred_keyframe_prior_matches_serial_without_second_decode(threshold,
     for key in ('threshold', 'sample_ts', 'diffs', 'early_stop', 'checked_pairs'):
         assert a[key] == b[key]
     assert '_prior_active_result' not in actual
-
-
-def test_spatial_concentration_diffuse_vs_localized():
-    # 1. 全画幅弥散性光影跳变 (整图均匀变化)
-    diffuse_map = np.full((180, 320), fill_value=10.0, dtype=np.float32)
-    conc_diffuse = _calc_spatial_concentration(diffuse_map)
-    # 所有 4x4 网格均值相同，集中度比值应为 1.0
-    assert abs(conc_diffuse - 1.0) < 1e-3
-
-    # 2. 局部高能前景运动 (仅左上角一个网格单元剧烈变化，其余全为 0)
-    local_map = np.zeros((180, 320), dtype=np.float32)
-    local_map[0:45, 0:80] = 50.0  # 局部能量密集
-    conc_local = _calc_spatial_concentration(local_map)
-    # 空间集中度应显著高于 1.35
-    assert conc_local > 3.0
 
 
 def test_prescreen_night_motion_not_dropped_as_static():

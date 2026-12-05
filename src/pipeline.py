@@ -584,7 +584,6 @@ class StreamingOrchestrator:
                     avg_s = el_s / max(1, n_done)
                     self.dashboard.update_prescreen(
                         completed=n_done,
-                        latest_file=Path(filepath).name,
                         speed_str=f"均速 {avg_s:.1f}s/个",
                     )
                     self._sync_queue_levels()
@@ -657,7 +656,6 @@ class StreamingOrchestrator:
             dur_label = f"({dur/60:.1f}m)" if dur > 60 else (f"({dur:.0f}s)" if dur > 0 else "")
             self.dashboard.update_analysis(
                 completed=self.dashboard.analysis_done,
-                latest_file=Path(filepath).name,
                 speed_str=f"正在分析 {dur_label}".strip(),
             )
 
@@ -751,10 +749,7 @@ class StreamingOrchestrator:
                 }
             )
             if self.dashboard is not None:
-                self.dashboard.update_analysis(
-                    completed=self.dashboard.analysis_done + 1,
-                    latest_file=Path(filepath).name,
-                )
+                self.dashboard.update_analysis(completed=self.dashboard.analysis_done + 1)
                 self._sync_queue_levels()
             return
 
@@ -887,7 +882,6 @@ class StreamingOrchestrator:
                         speed_str = f"{fps_val:.1f} 帧/秒（{hw_label}解码）" if fps_val > 0 else f"均速 {el_s / n_done:.1f}s/个"
                         self.dashboard.update_analysis(
                             completed=n_done,
-                            latest_file=Path(filepath).name,
                             speed_str=speed_str,
                         )
                         self._sync_queue_levels()
@@ -951,7 +945,6 @@ class StreamingOrchestrator:
                 speed_str = f"{fps_val:.1f} 帧/秒（{hw_label}解码）" if fps_val > 0 else f"均速 {el_s / n_done:.1f}s/个"
                 self.dashboard.update_analysis(
                     completed=n_done,
-                    latest_file=Path(filepath).name,
                     speed_str=speed_str,
                 )
                 self._sync_queue_levels()
@@ -1669,10 +1662,8 @@ class StreamingOrchestrator:
                                 el_sec = max(0.1, time.monotonic() - t_start)
                                 n_done = self.dashboard.render_done + 1
                                 avg_s = el_sec / max(1, n_done)
-                                enc_name = "NVENC" if gpu == "nv" else gpu.upper()
                                 self.dashboard.update_render(
                                     completed=n_done,
-                                    latest_batch=f"批次 {b_idx}（{enc_name} 编码）",
                                     speed_str=f"上批 {r_dur:.1f}s │ 均速 {avg_s:.1f}s/批",
                                 )
                                 self._sync_queue_levels()

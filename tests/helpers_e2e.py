@@ -21,20 +21,6 @@ FPS = 20
 AUDIO_RATE = 16_000
 
 
-def _pixels(scene: str, frame_index: int) -> np.ndarray:
-    pixels = np.full((128, 128), 40, dtype=np.uint8)
-    if scene == "motion_audio" and frame_index < 2 * FPS:
-        left = 24 + frame_index // 2
-        pixels[24:104, left:left + 42] = 225 if (frame_index // 4) % 2 else 60
-    elif scene == "arrival":
-        left = min(48, 12 + frame_index)
-        pixels[30:106, left:left + 30] = 180
-    elif scene == "motion":
-        left = 24 + frame_index // 4
-        pixels[24:104, left:left + 42] = 225 if (frame_index // 4) % 2 else 60
-    return pixels
-
-
 def _write_clip(path: Path, scene: str) -> None:
     create_synthetic_clip(
         path=path,

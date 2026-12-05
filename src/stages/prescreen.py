@@ -116,14 +116,6 @@ def _calc_spatial_metrics(diff_map: np.ndarray) -> tuple[float, float]:
     return concentration, max_cell_energy
 
 
-def _calc_spatial_concentration(diff_map: np.ndarray) -> float:
-    """计算 4x4 空间网格的能量集中度。
-    
-    真实前景移动（集中度高 >= 1.35）；全局光照/白平衡跳变（集中度低 < 1.2，整图弥漫）。
-    """
-    return _calc_spatial_metrics(diff_map)[0]
-
-
 def _evaluate_prescreen_motion(
     d: float,
     current_threshold: float,

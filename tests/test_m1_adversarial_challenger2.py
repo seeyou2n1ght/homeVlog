@@ -212,8 +212,7 @@ class TestDeviceLeaseReentryStress:
                 assert detector.decode_completion["reason"] in ("NORMAL_COMPLETION", "FALLBACK_DENSE_MOTION")
 
             elif f_type == "sparse":
-                with patch.object(detector, "_extract_keyframe_pts", return_value=([0.0, 15.0], 30.0, 15.0, 15.0)), \
-                     patch.object(detector, "_scan_keyframes_coarse", return_value=([(0.0, 0.1, 0.1), (15.0, 0.1, 0.1)], sparse_meta)), \
+                with patch.object(detector, "_scan_keyframes_coarse", return_value=([(0.0, 0.1, 0.1), (15.0, 0.1, 0.1)], sparse_meta)), \
                      patch.object(detector, "_decode_audio_pipe", return_value=np.zeros(16000, dtype=np.float32)), \
                      patch.object(detector.vad, "detect_events", return_value=([], {})), \
                      patch.object(detector, "_decode_file", return_value=(full_synth_frames, {}, np.zeros(0, dtype=np.float32), decode_meta)):

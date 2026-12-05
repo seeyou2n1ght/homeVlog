@@ -973,13 +973,9 @@ class PipelineDashboard:
         self.active_nv_decoders = 0
         self.max_nv_decoders = 1
 
-        self.last_prescreen_file = ""
-        self.last_analysis_file = ""
-        self.last_render_batch = ""
         self.recent_alerts: List[str] = []
 
         # 渲染批次文件级真实计数
-        self.render_done_files = 0
         self.render_inflight_files = 0
 
         # 无头/非交互环境流式汇报器
@@ -1065,8 +1061,6 @@ class PipelineDashboard:
             if total is not None:
                 self.prescreen_total = total
                 self.total_files = max(self.total_files, total)
-            if latest_file:
-                self.last_prescreen_file = latest_file
             if speed_str:
                 self.last_prescreen_speed = speed_str
         self.update_view()
@@ -1077,8 +1071,6 @@ class PipelineDashboard:
             self.analysis_done = completed
             if total is not None:
                 self.analysis_total = total
-            if latest_file:
-                self.last_analysis_file = latest_file
             if speed_str:
                 self.last_analysis_speed = speed_str
         self.update_view()
@@ -1091,8 +1083,6 @@ class PipelineDashboard:
             self.render_done = completed
             if total is not None:
                 self.render_total = total
-            if latest_batch:
-                self.last_render_batch = latest_batch
             if speed_str:
                 self.last_render_speed = speed_str
         self.update_view()
@@ -1104,11 +1094,10 @@ class PipelineDashboard:
         self.update_view()
 
     def render_batch_finished(self, n_files: int) -> None:
-        """批次渲染终结（成功/空批次/最终失败）：在飞转已成片计数。"""
+        """批次渲染终结时扣除在飞文件数。"""
         with self._lock:
             n = max(0, n_files)
             self.render_inflight_files = max(0, self.render_inflight_files - n)
-            self.render_done_files += n
         self.update_view()
 
     def set_queue_status(self, prescreen_q: int, analysis_q: int, render_q: int) -> None:
