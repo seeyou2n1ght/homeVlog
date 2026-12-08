@@ -39,200 +39,113 @@ def _explicit_config(config: dict) -> dict:
         explicit.pop(section, None)
     return explicit
 
+def _build_profile(name: str, description: str, overrides: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    prof = copy.deepcopy(_BASE_PROFILE)
+    prof["name"] = name
+    prof["description"] = description
+    for section, values in overrides.items():
+        prof[section].update(values)
+    return prof
+
+
 # Empirical defaults; independent recognition-quality acceptance is pending.
+_BASE_PROFILE: dict[str, Any] = {
+    "detection": {
+        "min_motion_threshold": 2.5,
+        "prescreen_diff_threshold": 8.5,
+        "fg_threshold": 12.0,
+        "timestamp_margin": 0.5,
+        "ambient_drift_suppress": True,
+        "ambient_drift_active_ratio": 0.35,
+        "ambient_drift_max_energy": 5.0,
+        "camera_motion_suppress": True,
+        "camera_motion_active_ratio": 0.65,
+        "camera_motion_max_cov": 0.60,
+        "camera_motion_max_focal_ratio": 3.5,
+    },
+    "audio_vad": {
+        "enabled": True,
+        "noise_margin_db": 14.0,
+        "min_dbfs": -32.0,
+        "window_ms": 50,
+        "sample_rate": 16000,
+        "prescreen_audio_gate": True,
+        "speech_min_dur": 0.5,
+    },
+    "segment": {
+        "apply_smoothing": True,
+        "min_motion_duration": 2.0,
+        "min_static_duration": 3.0,
+        "motion_absorb_energy_threshold": 12.0,
+        "adaptive_stationary_speed": True,
+        "gap_tolerance": 1.5,
+        "action_coalesce_gap": 1.2,
+        "pre_roll": 1.0,
+        "post_roll": 1.5,
+        "static_keyframe_interval": 55.0,
+        "keyframe_display_duration": 0.25,
+        "min_static_display_duration": 0.3,
+        "max_static_display_duration": 1.5,
+    },
+    "presence": {
+        "enabled": True,
+        "speed_factor": 4.0,
+        "max_presence_gap_s": 180.0,
+        "person_conf_threshold": 0.20,
+        "night_stationary_enabled": True,
+        "night_hours": [23, 7],
+        "night_speed_factor": 16.0,
+        "min_stationary_duration_s": 180.0,
+        "stationary_energy_max": 2.5,
+    },
+    "micro_motion": {
+        "enabled": True,
+        "cruise_speed": 16.0,
+        "day_energy_threshold": 16.0,
+        "day_cell_threshold": 35.0,
+        "night_energy_threshold": 18.0,
+        "night_cell_threshold": 45.0,
+        "min_active_cells": 2,
+        "hysteresis_low_ratio": 0.65,
+        "max_maintain_duration": 2.0,
+        "max_coalesce_duration": 8.0,
+    },
+}
+
 PROFILES: dict[str, dict[str, Any]] = {
-    "living_room": {
-        "name": "living_room",
-        "description": "客厅标准场景：平衡动作捕捉与光影漫射抑制，启用有人驻留4x温和快进与夜间睡眠16x延时",
-        "detection": {
-            "min_motion_threshold": 2.5,
-            "prescreen_diff_threshold": 8.5,
-            "fg_threshold": 12.0,
-            "timestamp_margin": 0.5,
-            "ambient_drift_suppress": True,
-            "ambient_drift_active_ratio": 0.35,
-            "ambient_drift_max_energy": 5.0,
-            "camera_motion_suppress": True,
-            "camera_motion_active_ratio": 0.65,
-            "camera_motion_max_cov": 0.60,
-            "camera_motion_max_focal_ratio": 3.5,
+    "living_room": _build_profile(
+        "living_room",
+        "客厅标准场景：平衡动作捕捉与光影漫射抑制，启用有人驻留4x温和快进与夜间睡眠16x延时",
+        {},
+    ),
+    "baby_room": _build_profile(
+        "baby_room",
+        "婴儿房高敏场景：极低微动触发门限，全黑红外夜视不误抑微动，高敏啼哭唤醒，较早入睡时间段",
+        {
+            "detection": {
+                "min_motion_threshold": 1.8, "prescreen_diff_threshold": 7.0, "fg_threshold": 8.0,
+                "ambient_drift_active_ratio": 0.40, "camera_motion_suppress": False, "camera_motion_active_ratio": 0.70,
+            },
+            "audio_vad": {"noise_margin_db": 12.0, "min_dbfs": -34.0, "speech_min_dur": 0.4},
+            "segment": {"min_motion_duration": 1.5, "motion_absorb_energy_threshold": 8.0, "action_coalesce_gap": 1.5},
+            "presence": {"person_conf_threshold": 0.15, "night_hours": [21, 8], "min_stationary_duration_s": 120.0, "stationary_energy_max": 2.0},
+            "micro_motion": {"day_cell_threshold": 38.0, "night_energy_threshold": 12.0, "night_cell_threshold": 25.0},
         },
-        "audio_vad": {
-            "enabled": True,
-            "noise_margin_db": 14.0,
-            "min_dbfs": -32.0,
-            "window_ms": 50,
-            "sample_rate": 16000,
-            "prescreen_audio_gate": True,
-            "speech_min_dur": 0.5,
+    ),
+    "outdoor_corridor": _build_profile(
+        "outdoor_corridor",
+        "室外与走廊场景：高抗噪与抗光影车灯漂移，较高运动门限，关闭室内驻留与睡眠延时",
+        {
+            "detection": {
+                "min_motion_threshold": 3.5, "prescreen_diff_threshold": 10.0, "fg_threshold": 15.0,
+                "ambient_drift_active_ratio": 0.30, "ambient_drift_max_energy": 6.0, "camera_motion_active_ratio": 0.60,
+            },
+            "audio_vad": {"enabled": False, "noise_margin_db": 18.0, "min_dbfs": -28.0, "prescreen_audio_gate": False},
+            "segment": {"min_motion_duration": 2.5, "min_static_duration": 4.0, "motion_absorb_energy_threshold": 15.0, "action_coalesce_gap": 1.0},
+            "presence": {"enabled": False, "person_conf_threshold": 0.35, "night_stationary_enabled": False},
+            "micro_motion": {"enabled": False, "day_energy_threshold": 20.0, "day_cell_threshold": 45.0, "night_energy_threshold": 25.0, "night_cell_threshold": 55.0},
         },
-        "segment": {
-            "apply_smoothing": True,
-            "min_motion_duration": 2.0,
-            "min_static_duration": 3.0,
-            "motion_absorb_energy_threshold": 12.0,
-            "adaptive_stationary_speed": True,
-            "gap_tolerance": 1.5,
-            "action_coalesce_gap": 1.2,
-            "pre_roll": 1.0,
-            "post_roll": 1.5,
-            "static_keyframe_interval": 55.0,
-            "keyframe_display_duration": 0.25,
-            "min_static_display_duration": 0.3,
-            "max_static_display_duration": 1.5,
-        },
-        "presence": {
-            "enabled": True,
-            "speed_factor": 4.0,
-            "max_presence_gap_s": 180.0,
-            "person_conf_threshold": 0.20,
-            "night_stationary_enabled": True,
-            "night_hours": [23, 7],
-            "night_speed_factor": 16.0,
-            "min_stationary_duration_s": 180.0,
-            "stationary_energy_max": 2.5,
-        },
-        "micro_motion": {
-            "enabled": True,
-            "cruise_speed": 16.0,
-            "day_energy_threshold": 16.0,
-            "day_cell_threshold": 35.0,
-            "night_energy_threshold": 18.0,
-            "night_cell_threshold": 45.0,
-            "min_active_cells": 2,
-            "hysteresis_low_ratio": 0.65,
-            "max_maintain_duration": 2.0,
-            "max_coalesce_duration": 8.0,
-        },
-    },
-    "baby_room": {
-        "name": "baby_room",
-        "description": "婴儿房高敏场景：极低微动触发门限，全黑红外夜视不误抑微动，高敏啼哭唤醒，较早入睡时间段",
-        "detection": {
-            "min_motion_threshold": 1.8,
-            "prescreen_diff_threshold": 7.0,
-            "fg_threshold": 8.0,
-            "timestamp_margin": 0.5,
-            "ambient_drift_suppress": True,   # 白天抑制大面积阳光漫射；夜间微光模式自动放行
-            "ambient_drift_active_ratio": 0.40,
-            "ambient_drift_max_energy": 5.0,
-            "camera_motion_suppress": False,  # 固定机位无云台巡航
-            "camera_motion_active_ratio": 0.70,
-            "camera_motion_max_cov": 0.60,
-            "camera_motion_max_focal_ratio": 3.5,
-        },
-        "audio_vad": {
-            "enabled": True,
-            "noise_margin_db": 12.0,  # 抑制空调/白噪误报，保留啼哭唤醒
-            "min_dbfs": -34.0,        # 捕捉真实啼哭并过滤低底噪
-            "window_ms": 50,
-            "sample_rate": 16000,
-            "prescreen_audio_gate": True,
-            "speech_min_dur": 0.4,
-        },
-        "segment": {
-            "apply_smoothing": True,
-            "min_motion_duration": 1.5,
-            "min_static_duration": 3.0,
-            "motion_absorb_energy_threshold": 8.0,
-            "adaptive_stationary_speed": True,
-            "gap_tolerance": 1.5,
-            "action_coalesce_gap": 1.5,
-            "pre_roll": 1.0,
-            "post_roll": 1.5,
-            "static_keyframe_interval": 55.0,
-            "keyframe_display_duration": 0.25,
-            "min_static_display_duration": 0.3,
-            "max_static_display_duration": 1.5,
-        },
-        "presence": {
-            "enabled": True,
-            "speed_factor": 4.0,
-            "max_presence_gap_s": 180.0,
-            "person_conf_threshold": 0.15,
-            "night_stationary_enabled": True,
-            "night_hours": [21, 8],   # 婴儿作息更早睡、更晚起
-            "night_speed_factor": 16.0,
-            "min_stationary_duration_s": 120.0,
-            "stationary_energy_max": 2.0,
-        },
-        "micro_motion": {
-            "enabled": True,
-            "cruise_speed": 16.0,
-            "day_energy_threshold": 16.0,
-            "day_cell_threshold": 38.0,
-            "night_energy_threshold": 12.0,
-            "night_cell_threshold": 25.0,
-            "min_active_cells": 2,
-            "hysteresis_low_ratio": 0.65,
-            "max_maintain_duration": 2.0,
-            "max_coalesce_duration": 8.0,
-        },
-    },
-    "outdoor_corridor": {
-        "name": "outdoor_corridor",
-        "description": "室外与走廊场景：高抗噪与抗光影车灯漂移，较高运动门限，关闭室内驻留与睡眠延时",
-        "detection": {
-            "min_motion_threshold": 3.5,
-            "prescreen_diff_threshold": 10.0,
-            "fg_threshold": 15.0,
-            "timestamp_margin": 0.5,
-            "ambient_drift_suppress": True,
-            "ambient_drift_active_ratio": 0.30,
-            "ambient_drift_max_energy": 6.0,
-            "camera_motion_suppress": True,
-            "camera_motion_active_ratio": 0.60,
-            "camera_motion_max_cov": 0.60,
-            "camera_motion_max_focal_ratio": 3.5,
-        },
-        "audio_vad": {
-            "enabled": False,
-            "noise_margin_db": 18.0,  # 抗风噪与道路背景噪声
-            "min_dbfs": -28.0,
-            "window_ms": 50,
-            "sample_rate": 16000,
-            "prescreen_audio_gate": False,  # 室外风噪不单独作为视频唤醒依据
-            "speech_min_dur": 0.5,
-        },
-        "segment": {
-            "apply_smoothing": True,
-            "min_motion_duration": 2.5,
-            "min_static_duration": 4.0,
-            "motion_absorb_energy_threshold": 15.0,
-            "adaptive_stationary_speed": True,
-            "gap_tolerance": 1.5,
-            "action_coalesce_gap": 1.0,
-            "pre_roll": 1.0,
-            "post_roll": 1.5,
-            "static_keyframe_interval": 55.0,
-            "keyframe_display_duration": 0.25,
-            "min_static_display_duration": 0.3,
-            "max_static_display_duration": 1.5,
-        },
-        "presence": {
-            "enabled": False,  # 走廊无熟睡或驻留陪伴
-            "speed_factor": 4.0,
-            "max_presence_gap_s": 180.0,
-            "person_conf_threshold": 0.35,
-            "night_stationary_enabled": False,
-            "night_hours": [23, 7],
-            "night_speed_factor": 16.0,
-            "min_stationary_duration_s": 180.0,
-            "stationary_energy_max": 2.5,
-        },
-        "micro_motion": {
-            "enabled": False,  # 室外无需夜间微动
-            "cruise_speed": 16.0,
-            "day_energy_threshold": 20.0,
-            "day_cell_threshold": 45.0,
-            "night_energy_threshold": 25.0,
-            "night_cell_threshold": 55.0,
-            "min_active_cells": 2,
-            "hysteresis_low_ratio": 0.65,
-            "max_maintain_duration": 2.0,
-            "max_coalesce_duration": 8.0,
-        },
-    },
+    ),
 }
 
 
@@ -404,24 +317,3 @@ def resolve_camera_config(
             cam_cfg[sec_name] = copy.deepcopy(sec_dict)
 
     return cam_cfg
-
-
-def get_available_profiles() -> list[str]:
-    """返回所有已支持的场景 Profile 列表。"""
-    return list(PROFILES.keys())
-
-
-def get_profile_description(profile_name: str) -> dict[str, Any]:
-    """返回特定 Profile 的详细说明与核心参数摘要。"""
-    if profile_name not in PROFILES:
-        raise KeyError(f"Unknown profile: {profile_name}. Available: {get_available_profiles()}")
-    p = PROFILES[profile_name]
-    return {
-        "name": p.get("name", profile_name),
-        "description": p.get("description", ""),
-        "min_motion_threshold": p.get("detection", {}).get("min_motion_threshold"),
-        "ambient_drift_suppress": p.get("detection", {}).get("ambient_drift_suppress"),
-        "audio_noise_margin_db": p.get("audio_vad", {}).get("noise_margin_db"),
-        "presence_enabled": p.get("presence", {}).get("enabled"),
-        "micro_motion_enabled": p.get("micro_motion", {}).get("enabled"),
-    }

@@ -116,7 +116,8 @@ def check_gpu_and_cuda() -> Dict[str, Any]:
     try:
         import pynvml
         pynvml.nvmlInit()
-        info["driver_version"] = pynvml.nvmlSystemGetDriverVersion().decode() if isinstance(pynvml.nvmlSystemGetDriverVersion(), bytes) else pynvml.nvmlSystemGetDriverVersion()
+        ver = pynvml.nvmlSystemGetDriverVersion()
+        info["driver_version"] = ver.decode() if isinstance(ver, bytes) else ver
     except Exception:
         pass
 
@@ -217,76 +218,41 @@ def print_doctor_report(console: Console = None, *, as_json: bool = False) -> bo
     table.add_column("状态", justify="center", width=10)
     table.add_column("详细诊断与配置信息", style="white")
 
-    # 1. Python 环境
     py_data = report["python"]
     if py_data["passed"]:
         table.add_row("Python 与算法库", "[bold green]✔ 正常[/bold green]", f"Python {py_data['version']} (PyTorch, PyAV, YOLO, OpenCV 就绪)")
     else:
-        all_passed = False
         missing = [k for k, v in py_data["packages"].items() if v is None]
         table.add_row("Python 与算法库", "[bold red]✖ 异常[/bold red]", f"缺少依赖包: {', '.join(missing)}")
 
-    # 2. FFmpeg 与硬件编解码
     ff_data = report["ffmpeg"]
     if ff_data["passed"]:
-        encoders = []
-        if ff_data["nvenc"]:
-            encoders.append("NVENC HEVC")
-        if ff_data["qsv"]:
-            encoders.append("QSV HEVC")
+        encoders = [name for flag, name in ((ff_data["nvenc"], "NVENC HEVC"), (ff_data["qsv"], "QSV HEVC")) if flag]
         table.add_row("FFmpeg 硬件编解码", "[bold green]✔ 就绪[/bold green]", f"{ff_data['version'][:35]} | 硬件加速: {', '.join(encoders)}")
     else:
-        all_passed = False
         table.add_row("FFmpeg 硬件编解码", "[bold red]✖ 缺失[/bold red]", ff_data.get("error", "未检测到 hevc_nvenc 或 hevc_qsv 硬件加速编码器"))
 
-    # 3. GPU 与 CUDA
     gpu_data = report["gpu"]
     if gpu_data["cuda_available"] and gpu_data["devices"]:
-        dev_desc = ", ".join([f"{d['name']} ({d['total_memory_mb']/1024:.1f} GB)" for d in gpu_data["devices"]])
+        dev_desc = ", ".join(f"{d['name']} ({d['total_memory_mb']/1024:.1f} GB)" for d in gpu_data["devices"])
         table.add_row("GPU 算力与显存", "[bold green]✔ 就绪[/bold green]", f"{dev_desc} (驱动: {gpu_data['driver_version']})")
     else:
         table.add_row("GPU 算力与显存", "[yellow]⚠ 降级[/yellow]", "未检测到可用 CUDA GPU，将以 CPU 模式运行")
 
-    # 4. 存储与 NAS
     st_data = report["storage"]
-    storage_msgs = []
-    for inp in st_data["inputs"]:
-        if inp["exists"]:
-            storage_msgs.append(f"[green]✔[/green] {Path(inp['path']).name} ({inp['latency_ms']}ms)")
-        else:
-            storage_msgs.append(f"[red]✖ 未挂载:[/] {inp['path']}")
-            all_passed = False
+    storage_msgs = [
+        f"[green]✔[/green] {Path(inp['path']).name} ({inp['latency_ms']}ms)" if inp["exists"] else f"[red]✖ 未挂载:[/] {inp['path']}"
+        for inp in st_data["inputs"]
+    ]
     storage_msgs.append(f"输出盘剩余空间: [bold]{st_data['output_free_gb']} GB[/bold] (阈值 {st_data['output_min_gb']} GB)")
-
-    if not st_data["disk_ok"]:
-        all_passed = False
-
     st_status = "[bold green]✔ 就绪[/bold green]" if st_data["disk_ok"] and all(i["exists"] for i in st_data["inputs"]) else "[bold red]✖ 警告[/bold red]"
     table.add_row("存储与网络挂载", st_status, " | ".join(storage_msgs))
 
-    # 5. YOLO 权重
     md_data = report["model"]
     if md_data["exists"]:
         table.add_row("YOLO 视觉模型", "[bold green]✔ 就绪[/bold green]", f"{Path(md_data['model_path']).name} ({md_data['size_mb']} MB)")
     else:
-        all_passed = False
         table.add_row("YOLO 视觉模型", "[bold red]✖ 缺失[/bold red]", f"模型文件不存在: {md_data['model_path']}")
-
-    # 6. 自适应硬件调度推导 (Auto-Tuner)
-    try:
-        from src.hardware.autotune import probe_hardware, compute_optimal_concurrency
-        snap = probe_hardware()
-        opt = compute_optimal_concurrency(snap)
-        r_con = opt["render"].get("max_concurrency", 3)
-        nv_enc = opt["hardware"].get("max_nv_concurrency", 2)
-        qsv_enc = opt["hardware"].get("max_qsv_render_concurrency", 1)
-        a_wok = opt["detection"].get("analysis_max_workers", 3)
-        nv_dec = opt["scheduler"].get("max_nv_decoders", 2)
-        vram_wm = opt["scheduler"].get("vram_watermark_mb", 6200)
-        tune_desc = f"推荐渲染 {r_con} 路 ({nv_enc} NVENC + {qsv_enc} QSV) | 分析 {a_wok} 路 (NVDEC借调 {nv_dec}) | 显存水线 {vram_wm} MB (仅作兜底，显式配置优先)"
-        table.add_row("自适应算力推荐", "[bold green]✔ 动态推导[/bold green]", tune_desc)
-    except Exception as e:
-        table.add_row("自适应算力推荐", "[yellow]⚠ 默认[/yellow]", f"推导探针跳过: {e}")
 
     title_color = "green" if all_passed else "yellow"
     panel_title = f"[bold {title_color}]🩺 HomeVlog 系统就绪体检报告[/bold {title_color}]"

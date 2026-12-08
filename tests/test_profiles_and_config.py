@@ -14,8 +14,6 @@ from src.core.config import load_config, validate_config
 from src.core.profiles import (
     PROFILES,
     apply_motion_sensitivity,
-    get_available_profiles,
-    get_profile_description,
     resolve_camera_config,
     resolve_profile_config,
 )
@@ -52,20 +50,9 @@ def test_software_render_policy_allows_one_worker(policy):
         validate_config(config)
 
 
-@pytest.mark.parametrize("value", [None, 0, 1, 4, 2.5, True, "3"])
-def test_nv_tail_capacity_rejects_invalid_configuration(value):
-    with pytest.raises(ValueError, match="nv_tail_concurrency"):
-        validate_config({"render": {"nv_tail_concurrency": value}})
-
-
-@pytest.mark.parametrize("value", [2, 3])
-def test_nv_tail_capacity_accepts_bounded_configuration(value):
-    validate_config({"render": {"nv_tail_concurrency": value}})
-
-
 def test_available_profiles_and_contract():
     """验证场景预设列表与字段契约完整性。"""
-    profiles = get_available_profiles()
+    profiles = list(PROFILES.keys())
     assert "living_room" in profiles
     assert "baby_room" in profiles
     assert "outdoor_corridor" in profiles
@@ -90,10 +77,7 @@ def test_available_profiles_and_contract():
             "micro_motion": prof["micro_motion"],
         }
         validate_config(dummy_cfg)
-
-        desc = get_profile_description(name)
-        assert desc["name"] == name
-        assert "min_motion_threshold" in desc
+        assert "min_motion_threshold" in prof["detection"]
 
 
 def test_motion_sensitivity_scaling_dynamics():
@@ -242,7 +226,7 @@ def test_load_config_end_to_end_integration():
         assert sec in cfg, f"加载结果缺少核心段: {sec}"
 
     # 2. 全局预设与主旋钮校验
-    assert cfg["detection"]["profile"] in get_available_profiles()
+    assert cfg["detection"]["profile"] in PROFILES
     assert cfg["detection"]["motion_sensitivity"] > 0
 
     # 3. 负向校验: 无效预设抛出 ValueError
@@ -364,31 +348,21 @@ class TestIFramePrescreenConfigGovernance:
         from src.core.config import validate_config
 
         valid = {
-            "output": {"fps": 20, "audio": {"codec": "aac", "concat_codec": "auto"}},
-            "detection": {
-                "cpu_analysis_workers": 2,
-                "cpu_analysis_max_duration_s": 600.0,
-                "cpu_decode_threads": 4,
-            },
+            "output": {"fps": 20, "audio": {"codec": "aac"}},
+            "detection": {"cpu_decode_threads": 4},
             "render": {
                 "night_sparse_enabled": True,
                 "night_sparse_min_duration_s": 16.0,
-                "nv_tail_use_cpu_decode": True,
-                "cpu_nvenc_decode_threads": 6,
             },
         }
         validate_config(valid)
 
-        with pytest.raises(ValueError, match="cpu_analysis_workers must be non-negative"):
-            validate_config({"detection": {"cpu_analysis_workers": -1}})
-        with pytest.raises(ValueError, match="cpu_analysis_max_duration_s must be positive"):
-            validate_config({"detection": {"cpu_analysis_max_duration_s": 0}})
+        with pytest.raises(ValueError, match="cpu_decode_threads must be non-negative"):
+            validate_config({"detection": {"cpu_decode_threads": -1}})
         with pytest.raises(ValueError, match="night_sparse_enabled must be a boolean"):
             validate_config({"render": {"night_sparse_enabled": "yes"}})
         with pytest.raises(ValueError, match="night_sparse_min_duration_s must be >= 4.0"):
             validate_config({"render": {"night_sparse_min_duration_s": 2.0}})
-        with pytest.raises(ValueError, match="Unsupported output.audio.concat_codec"):
-            validate_config({"output": {"audio": {"concat_codec": "invalid_codec"}}})
 
 
 def test_profile_prescreen_audio_vad_and_adaptive_stationary_defaults():

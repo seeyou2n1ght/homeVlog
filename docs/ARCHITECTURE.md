@@ -58,7 +58,7 @@ flowchart TD
 - **CLI / UI (`main.py`, `src/ui/`)**: 系统入口、参数解析、仪表盘与启动诊断（`cli.py`, `dashboard.py`, `doctor.py`）
 - **Stages Layer (`src/stages/`)**: 业务流程编排（`scanner.py`, `prescreen.py`, `detector.py`, `timeline.py`, `renderer.py`, `companion.py`, `delivery_recovery.py`, `pipeline_types.py`）
 - **Algorithms Layer (`src/algorithms/`)**: 纯算法无状态实现（`filters.py`, `motion_trace.py`, `segment.py`, `yolo_verifier.py`, `audio_features.py`）
-- **Hardware Layer (`src/hardware/`)**: 硬件资源与子进程管理（`ffmpeg.py`, `frame_pool.py`, `monitor.py`, `render_cache.py`, `scheduler.py`, `autotune.py`, `lifecycle.py`）
+- **Hardware Layer (`src/hardware/`)**: 硬件资源与子进程管理（`ffmpeg.py`, `frame_pool.py`, `monitor.py`, `render_cache.py`, `scheduler.py`, `lifecycle.py`）
 - **Core Layer (`src/core/`)**: 核心基础库与单一事实源（`database.py`, `config.py`, `identity.py`, `profiles.py`, `replay_evidence.py`, `replay_journal.py`, `run_observation.py`, `utils.py`, `process_lock.py`）
 
 流水线主协调器 `src/pipeline.py` 位于顶层，直接协调上述模块，层间依赖遵循严格自顶向下调用契约。
@@ -148,7 +148,7 @@ Fingerprint 应覆盖会影响分析语义的输入，例如：
 
 Fingerprint 改变时，可以失效算法生成的数据。
 
-`processing_fingerprint` 与 `file_identity` 统一收敛至基础层 `src/core/identity.py`，确保基础层对硬件层零依赖。`src/hardware/render_cache.py` 仅 re-export 该函数以维持向后兼容性。
+`processing_fingerprint` 与 `file_identity` 统一收敛至基础层 `src/core/identity.py`，确保基础层对硬件层零依赖。
 
 ---
 
@@ -404,27 +404,19 @@ Scheduler 可以根据：
 
 ---
 
-## 8.4 Tail Guard, Dynamic Steal Balancing & NV Tier-3 (ADR0072 & ADR0087)
+## 8.4 Tail Guard & Dynamic Steal Balancing
 
-生产默认配置已启用 `render.nv_tail_concurrency: 3` 与 `render.nv_tail_use_cpu_decode: true`（ADR0087）：在默认 NV 预算 2 下，当上游满足尾段准入条件且原 QSV/显存门禁通过时，借用第 3 个 NVENC 尾段许可；采用软解码供帧避免与尾部 NVDEC 解码争用硬件引擎。
+异构渲染编队固定按配置的 NV 预算与 QSV 渲染槽位执行（默认 2 NVENC + 1 QSV），不再动态借用第 3 路 `nv_tail_0` 或软解供帧（ADR0101）：
 
-- **借用前置条件**：仅当预筛/分析队列 `unfinished_tasks` 全部归零、未取消、全部渲染输入派发完毕且原 QSV 准入/显存检查通过时才允许借用。NV semaphore 仍为同一实例，作用域结束撤销空闲额外许可；若全部在用则登记撤销债务，由后续真实租约归还偿还，不提前释放未确认停止的媒体许可。债务未清不允许再次借用。
+- **上游让渡**：上游预筛/分析队列未排空前，QSV 仅消化纯静态轻量批次，把核显算力保留给上游分析；
 - **退出守卫**：所有源派发完成后，重队列为空或排队任务数不超过活跃 NV 数时，QSV 停止领取重批次；
-- **准入门限**：派发完成前沿用配置上限（当前 420 秒）；之后为配置上限、180 秒和 NV 剩余 ETA 的 0.8 倍三者最小值。成本是队列活动源时长，包含夜间/存在状态，并非仅常速动态展示时长；
-- **线程复用（ADR0072）**：异构 NV/QSV 编队在配置 NV 预算至少 3、所有源已派发、最轻剩余批次严格超过 QSV 最大收尾准入，且现有显存探针取得低于水位的有效非负有限值时，允许原 QSV 线程结束自己的统计后进入现有 NV 循环；水位过高、探针缺失或失败时继续原 NV 处理并在后续循环重检，不取消在途任务。
+- **准入门限**：派发完成前沿用配置上限（当前 420 秒）；之后按配置上限、180 秒和 NV 剩余 ETA 计算收尾准入。成本是队列活动源时长，包含夜间/存在状态，并非仅常速动态展示时长。
 
 其目标是最小化端到端 `makespan`；是否改善收尾由同条件完整墙钟验证。
 
 ---
 
-## 8.5 Hardware Auto-Tuning & Dynamic Provisioning (ADR0078)
-
-系统在 `src/hardware/autotune.py` 中实现了硬件自适应画像探测与并发参数推导：
-- **硬件探测**：获取 CPU 逻辑/物理核心数、RAM 总量、CUDA GPU 设备名称与显存总量、NVML 驱动版本，以及 FFmpeg 对 `hevc_nvenc` 与 `hevc_qsv` 的硬件支持；
-- **数学推导**：基于 Little's Law 流水线平衡与显存安全上界（VRAM <= 85%），推导计算出推荐并发向量 $(N_{\text{nv\_enc}}, N_{\text{qsv\_enc}}, N_{\text{nv\_dec}}, N_{\text{qsv\_dec}})$；
-- **分层保全**：当启用 `scheduler.auto_tune: true` 时，仅对缺失的缺省并发参数进行自适应补全，用户专家级显式配置始终享有最高覆盖优先级。
-
-## 8.6 Hysteresis Control in Cooperative Decoding (ADR0079)
+## 8.5 Hysteresis Control in Cooperative Decoding (ADR0079)
 
 在主渲染阶段进行中，`WorkStealingManager.get_analysis_device` 采用滞回比较器（Hysteresis Controller）：
 - 当队列积压达到 `watermark_high` 且显存与槽位安全时，状态跃迁至 `COOPERATIVE_RENDER_COEXIST` 并分配 `cuda`（NVDEC）解码；
@@ -640,15 +632,12 @@ $$\text{local\_t} = \max\left(0.0, \min\left(\text{start\_time} - \text{file\_of
 | **`MICRO_MOTION`** | **16.0x 基准 + 长时对数封顶浓缩**（$40\text{s}$ 后渐近收敛至 $\approx 8\text{s}$） | YOLO 未框选目标但局部窗口物理运动达日/夜微动能量阈值 | 夜间睡眠翻身、微弱手足活动、遮挡动作（事件保全，不再回退误燃为 1x `DYNAMIC`） |
 | **`STATIC`** | **55.0s 抽 1 帧** (幻灯片快进) | 差分能量 $< 2.5$，无人无声，深度睡眠静止 | 纯静态空房间背景、深夜平稳深度睡眠期（极限浓缩） |
 
-### 跨文件时序因果链传递 (Cross-File Presence Propagation)
-监控录像通常每 5~10 分钟切分为独立物理文件。若仅在单文件内检测，处于文件首尾的切片（如视频结束前坐定、下一段视频开头站立）会因边界截断被判定为静态丢弃。
-因此，时间线构建必须在跨文件全局序列上执行 `resolve_presence_segments`，并在完成因果链状态传递后再通过 `split_segments_at_file_boundaries` 投影回各物理文件边界，确保 Virtual Concat 寻道绝对安全。
+### 单文件稳定时间轴契约
+流式批次渲染与伴随资产生成均直接使用单文件持久化分析结果构建时间轴（不执行跨文件 `resolve_presence_segments` 重判或 `macro_collapse_static` 折叠，见 ADR0016 / ADR0101），确保每个批次与最终交付时间轴完全一致且与分析完成顺序无关。
 
 单文件稠密输入的活动时间轴含加速段时，可在原缩放、下载及抽帧链后，用一次 `select/setpts/fps` 代替逐片段的视频分支。平衡区间查找复现原 trim 的帧刻度、局部时间戳和共享展示计划的整数帧槽；音频仍复用原逐段处理链。仅适用于 CPU/CUDA passthrough、无稀疏映射、无渐变/OSD、无静态段且切片不重叠、不短于一个帧周期的输入，其余保留原图。该路径不改变解码、编码配置或硬件租约，见 ADR0042。
 
 批次末端音频在重采样、补齐和计划样本数裁剪之后，以`asettb=1/<sample_rate>,asetpts=N`建立整数采样时钟；段内变速、淡入淡出和截取保持原规则。不得用浮点`N/SR/TB`重建末端时钟，以免长音频包出现一采样点舍入差异。
-
-流式批次是例外：分析尚未完成时禁止执行跨文件 presence 重判，批次只使用已持久化的单文件分析状态，避免同一素材因邻居任务完成顺序不同而生成不同时间轴。跨文件 presence 仅在分析结果稳定后由全量时间轴构建路径执行。
 
 ### 渲染端活动实体集集合契约
 ```text
@@ -660,7 +649,7 @@ ACTIVE_STATES = {"DYNAMIC", "DYNAMIC_AUDIO", "PRESENCE", "NIGHT_STATIONARY", "MI
 
 ## 10.7 Filter Graph Duration Invariance and EOF Clamping (滤镜图时长硬截断不变量)
 
-在非连续稀疏混合解码（`sparse_mixed`）或关键帧抽帧渲染模式下，输入视频流经 `select` 过滤器跳过了长时间静态区间。
+在稀疏抽帧或虚拟拼接渲染模式下，输入视频流经 `select` 或 EDL 跳过了长时间静态区间。
 此时，`trim=start=s:end=e` 滤镜在区间末端发射 EOF 时，其携带的流内 `eof_pts` 可能会直接跳跃至后续下一个被选中区间的起始时间戳。
 
 **架构铁律**：
@@ -919,11 +908,9 @@ HomeVlog operates strictly as a headless CLI pipeline. The web audit workbench (
 
 `config/settings.yaml` 是用户可配置运行行为的入口之一。
 
-配置路径与缓存由 `src.core.config` 持有。非法配置不替换有效缓存。生产调用方使用分层模块的规范入口。
+配置路径与缓存由 `src.core.config` 持有。非法配置不替换有效缓存。生产调用方使用分层模块的规范入口，直接由显式配置文件与各模块默认值提供硬件并发参数（`autotune.py` 已于 ADR0101 退役）。
 
-CLI、单源诊断和隔离基准在加载配置时提供硬件调优函数。调优补全未声明的值，配置层在发布缓存前验证结果。
-
-`pipeline.render_gpu_policy: cpu_only`（别名 `software`）为预筛、分析和渲染选用软件路径。此模式跳过硬件自动调优，使用 `render.max_concurrency` 配置 CPU 渲染线程数量，并继续计入共享 I/O 预算。
+`pipeline.render_gpu_policy: cpu_only`（别名 `software`）为预筛、分析和渲染选用软件路径，使用 `render.max_concurrency` 配置 CPU 渲染线程数量，并继续计入共享 I/O 预算。
 
 配置必须满足：
 

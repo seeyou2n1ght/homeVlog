@@ -24,7 +24,6 @@ from src.stages.timeline import (
     generate_timecode_subtitles,
     src_offset_at_display,
     _format_srt_timestamp,
-    _format_ass_timestamp,
 )
 
 
@@ -110,7 +109,7 @@ class TestSegmentClusteringAndSmoothing:
         assert len(segs) >= 1
         dyn = [s for s in segs if s.is_dynamic]
         assert len(dyn) == 1
-        stat = [s for s in segs if s.is_static]
+        stat = [s for s in segs if s.state == "STATIC"]
         assert len(stat) >= 1
         assert all(not s.is_dynamic for s in stat)
         # pre_roll/post_roll 垫底保护
@@ -195,9 +194,8 @@ class TestSpeedRampingMathInvariants:
 class TestTimecodeAndSubtitles:
     """测试时间码 OSD 滤镜转义与字幕生成。"""
 
-    def test_format_srt_and_ass_timestamps(self):
+    def test_format_srt_timestamp(self):
         assert _format_srt_timestamp(3661.123) == "01:01:01,123"
-        assert _format_ass_timestamp(3661.12) == "1:01:01.12"
 
     def test_build_timecode_drawtext_filter_escaping(self):
         flt = build_timecode_drawtext_filter(
@@ -353,8 +351,8 @@ class TestPresenceAndMicroMotionPlans:
         resolved = resolve_presence_segments(segs, max_presence_gap_s=120.0, person_conf_threshold=0.30)
         assert resolved[1].state == "STATIC"
 
-    def test_sparse_mixed_non_static_trim_duration_clamped(self):
-        """稀疏段与合成出口均按计划帧数截断，防止 EOF PTS 泄露。"""
+    def test_non_static_trim_duration_clamped(self):
+        """各段与合成出口均按计划帧数截断，防止 EOF PTS 泄露。"""
         from src.stages.timeline import TimelineSegment, build_concat_filter
         timeline = [
             TimelineSegment("f1.mp4", 0, 0.0, 10.0, "MICRO_MOTION", 10.0),
@@ -364,7 +362,6 @@ class TestPresenceAndMicroMotionPlans:
         fc = build_concat_filter(
             timeline,
             rows=[{"filepath": "f1.mp4", "has_audio": False}],
-            sparse_mixed=True,
         )
         assert fc.count("trim=end_frame=") == len(timeline) + 1
         assert "[v_tmp]tpad=stop_mode=clone" in fc

@@ -478,7 +478,7 @@ class TestSegmentsTableLifecycle:
     """测试 segments 关系表规范化读写、人工审核打标与时间轴反向纠偏生效"""
 
     def test_segments_table_relational_lifecycle(self, tmp_path):
-        from src.stages.timeline import build_timeline
+        from src.stages.timeline import build_timeline_from_rows
         from src.algorithms.segment import Segment
 
         db_path = tmp_path / "test_segments.db"
@@ -517,7 +517,7 @@ class TestSegmentsTableLifecycle:
             assert db.get_dynamic_duration_for_file(fp) == 30.0
 
             # 4. 验证时间轴生成消费
-            timeline = build_timeline(db, "20260901", 0)
+            timeline = build_timeline_from_rows(db.get_all_file_tasks_for_date("20260901", 0), "20260901")
             dynamic_timeline_segs = [t for t in timeline if t.state == "DYNAMIC"]
             assert len(dynamic_timeline_segs) == 1
             assert dynamic_timeline_segs[0].duration == 30.0

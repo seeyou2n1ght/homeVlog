@@ -105,13 +105,13 @@ Superseded by: ADR xxxx
 | ADR 0069 | 人工排除、交付准备与配置写者边界 | [ACTIVE] Accepted | 2026-10 | — |
 | ADR 0070 | 整数音频时钟与有界分组 | [ACTIVE] Accepted | 2026-10 | — |
 | ADR 0071 | 非侵入式分析耗时微观分解与交付 I/O 审查 | [ACTIVE] Accepted | 2026-10 | — |
-| ADR 0072 | 可选 NV 尾段接管调度 | [ACTIVE] Accepted | 2026-10 | — |
+| ADR 0072 | 可选 NV 尾段接管调度 | Superseded | 2026-10 | Superseded by ADR 0101 |
 | ADR 0073 | 调用线程拥有接缝校验容器 | [ACTIVE] Accepted | 2026-10 | — |
 | ADR 0074 | 驻留必须区分人物观测与推导状态 | Rejected | 2026-10 | — |
 | ADR 0075 | 在交付帧序列上按需生成日常观看版 | Superseded | 2026-10 | Superseded by ADR 0076 / ADR 0082 |
 | ADR 0076 | 聚焦纯视频处理与流水线精炼 | Superseded | 2026-10 | Superseded by ADR 0082 |
-| ADR 0077 | 仅在上游完成后借用第三 NV 尾段许可 | [ACTIVE] Accepted | 2026-10 | Evolves into ADR 0087 |
-| ADR 0078 | 硬件自适应画像探测与并发参数推荐 | [ACTIVE] Accepted | 2026-11 | — |
+| ADR 0077 | 仅在上游完成后借用第三 NV 尾段许可 | Superseded | 2026-10 | Superseded by ADR 0101 |
+| ADR 0078 | 硬件自适应画像探测与并发参数推荐 | Superseded | 2026-11 | Superseded by ADR 0101 |
 | ADR 0079 | 异构协同滞回调度控制 | [ACTIVE] Accepted | 2026-11 | — |
 | ADR 0080 | 成本感知设备路由与重任务 NVDEC 优先 | [ACTIVE] Accepted | 2026-11 | — |
 | ADR 0081 | 双端非对称优先调度与 NVMe 本地预暂存直通 | [ACTIVE] Accepted | 2026-11 | — |
@@ -120,19 +120,21 @@ Superseded by: ADR xxxx
 | ADR 0084 | 尾段自适应工作窃取与次长切片双 GPU 负载均衡 | [ACTIVE] Accepted | 2026-11 | — |
 | ADR 0085 | 关键帧粗扫根因校准、异步 YOLO 流水线重叠与双阶段均衡收敛 | [ACTIVE] Accepted | 2026-11 | — |
 | ADR 0086 | 关键帧视觉观测暂存与前源先验结算 | Rejected | 2026-11 | — |
-| ADR 0087 | 两阶段流水线渲染减负与异构去争用 | [ACTIVE] Accepted | 2026-11 | — |
+| ADR 0087 | 两阶段流水线渲染减负与异构去争用 | Partially Superseded | 2026-11 | `nv_tail_0`/`cpu_nvenc`/`cpu_analysis_workers` 退役于 ADR 0101；其余保持有效 |
 | ADR 0088 | 分析并发度收敛、全解码渲染权重校准与中间批产物精简 | [ACTIVE] Accepted | 2026-11 | — |
 | ADR 0089 | 全彩 640×360 YOLO 管道直通、高精确率分段门控与长时静止对数封顶浓缩 | [ACTIVE] Accepted | 2026-11 | Evolves ADR 0001, ADR 0013, ADR 0019 |
 | ADR 0090 | CUDA 分析解码抗锯齿下采样统一与无视觉纯音频切片边界收紧 | [ACTIVE] Accepted | 2026-11 | Evolves ADR 0089 |
 | ADR 0091 | 批次发布与恢复共用计划帧时钟 | [ACTIVE] Accepted | 2026-11 | Evolves ADR 0004, ADR 0024 |
 | ADR 0092 | 按运行关联事件、批次与交付状态 | [ACTIVE] Accepted | 2026-11 | — |
 | ADR 0093 | 身份读取失败时保留分析结果 | [ACTIVE] Accepted | 2026-12 | — |
-| ADR 0094 | 分析-渲染共享有界暂存、音频读流取消对齐与流式预编码拼接 | [ACTIVE] Accepted | 2026-12 | Evolves ADR 0020, ADR 0081, ADR 0088 |
+| ADR 0094 | 分析-渲染共享有界暂存、音频读流取消对齐与流式预编码拼接 | Partially Superseded | 2026-12 | `StreamingAudioConcatEncoder` 退役于 ADR 0101；暂存与音频读流取消保持有效 |
 | ADR 0095 | 数据库版本迁移、交付摘要持久化、只读 Dry-Run 与 CLI/仪表盘统一 | [ACTIVE] Accepted | 2026-12 | Evolves ADR 0028, ADR 0069, ADR 0082, ADR 0092 |
-| ADR 0096 | 精析缩放一致性、暂存身份与流式音频取消 | [ACTIVE] Accepted | 2026-12 | Evolves ADR 0090, ADR 0093, ADR 0094 |
+| ADR 0096 | 精析缩放一致性、暂存身份与流式音频取消 | Partially Superseded | 2026-12 | 流式音频预编码路径退役于 ADR 0101；精析缩放与暂存身份保持有效 |
 | ADR 0097 | 预筛前片依赖、交付源身份及取消后的工作目录所有权 | [ACTIVE] Accepted | 2026-12 | Evolves ADR 0093, ADR 0096 |
 | ADR 0098 | 源片段时钟与实际交付批次 | [ACTIVE] Accepted | 2026-12 | Evolves ADR 0091 |
 | ADR 0099 | 交付提交时核对日期机位源集合 | [ACTIVE] Accepted | 2026-12 | Evolves ADR 0095, ADR 0097 |
+| ADR 0100 | 统一夜间区间与历史分段复用 | [ACTIVE] Accepted | 2026-12 | — |
+| ADR 0101 | 保质保真前提下的代码库瘦身与低收益旁路退役 | [ACTIVE] Accepted | 2026-12 | Supersedes ADR 0072, 0077, 0078; Partially Supersedes ADR 0087, 0094, 0096 |
 
 ---
 
@@ -2053,3 +2055,20 @@ concat内部也保留原位置的临时MP4及ffconcat清单，不经失败归档
 ## ADR0100：统一夜间区间与历史分段复用（2026-12-04）
 
 运动检测、YOLO、活动细分与驻留判定共用源时间的左闭右开区间，支持同日及跨午夜配置。旧驻留逻辑把同日区间全天视为夜间，并对小时向下取整。仅同日区间和含非整点边界的配置更新分析指纹；内置整点跨午夜配置沿用原指纹。历史成功交付仍遵循显式覆盖规则。
+
+## ADR0101：保质保真前提下的代码库瘦身与低收益旁路退役（2026-12-08）
+
+状态：Accepted。
+
+在不改变成片画质、帧/采样时钟精度、识别准确率、断点续跑及并发安全边界的前提下，退役以下已禁用、已证伪、被主路径取代或无生产调用方的内部旁路，并同步清理 `config/settings.yaml` 中失去运行时语义的配置键：
+
+1. **最终拼接流式音频预编码器 (`StreamingAudioConcatEncoder`)**：移除后台保序 AAC 预编码进程与 `DualEndedBatchQueue.pop_heaviest(preferred_batch=...)`；`concat_output_files()` 统一走单路径音频重编码并保留 `-moov_size` 单遍文件头索引预留及回退。
+2. **硬件自动调优 (`src/hardware/autotune.py`, `scheduler.auto_tune`)**：生产 `config/settings.yaml` 已显式配置全部硬件/调度参数，移除运行期探测推导及 `--doctor` 推荐行。
+3. **预筛 `stream_fps` 模式**：生产与默认配置均使用 `keyframes`，移除连续低帧率预筛分支（保留 `keyframes`、`auto` 与 `legacy_seek` 兜底）。
+4. **NV 尾段第三路接管 (`nv_tail_0`, `NvencSemaphore`, `nv_tail_concurrency`, `nv_tail_use_cpu_decode`, `cpu_nvenc_decode_threads`)**：回归标准 `threading.Semaphore(max_nv_concurrency)` 与固定 2 NVENC + 1 QSV 异构编队，移除尾段软解 `cpu_nvenc` 路径。
+5. **分段音频提取旁路 (`GroupedAudioPlan`, `_prepare_grouped_audio`)**：现代批次规模为单文件（`batch_max_files: 1`）且已启用层级音频滤镜树，移除仅在 `>120` 段触发的独立多路音频提取。
+6. **CPU 混合分析并发 (`cpu_analysis_workers`, `cpu_analysis_max_duration_s`, `AnalysisQueue.get_short`)**：生产已实证禁用（默认 0），保留 `cpu_decode_threads` 供 `cpu_only` 纯软解路径使用。
+7. **混合静态稀疏旁路 (`sparse_mixed`, `mixed_sparse_enabled`) 与非紧凑混合虚拟拼接分支**：单文件纯静态继续使用 `build_virtual_concat_plan`，单文件混合动态继续使用 `build_compact_virtual_concat_plan`。
+8. **跨文件 `resolve_presence=True` / `macro_collapse_static`、`aac_mf` (`output.audio.concat_codec`)、`scheduler.cold_start_burst`、已退役 `review_history.json` 发布与未暴露的 ASS 字幕生成**：全部无有效生产收益或已被默认行为取代，统一清理。
+
+所有识别算法（灰度/空间网格运动检测、VAD、YOLO 验证、五级自适应浓缩）、渲染编码参数、PyAV 解码兜底、Stage-Once 暂存、接缝校验与交付恢复契约均保持不变。

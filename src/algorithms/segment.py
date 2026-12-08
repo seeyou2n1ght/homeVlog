@@ -61,11 +61,6 @@ class Segment:
         """Returns True if segment represents high-speed/1x active dynamic motion or audio."""
         return self.state in (SegmentState.DYNAMIC, SegmentState.DYNAMIC_AUDIO)
 
-    @property
-    def is_static(self) -> bool:
-        """Returns True if segment represents static background footage."""
-        return self.state == SegmentState.STATIC
-
 
 def build_segments(
     frame_labels: list[dict],
@@ -429,19 +424,26 @@ def _can_merge(a: Segment, b: Segment, gap_tolerance: float = 0.5) -> bool:
     return a.state == b.state and gap <= gap_tolerance
 
 
+def _absorb_segment(target: Segment, source: Segment, *, extend_left: bool = False) -> None:
+    if extend_left:
+        target.start_time = source.start_time
+    else:
+        target.end_time = source.end_time
+    target.max_energy = max(target.max_energy, source.max_energy)
+    target.avg_confidence = max(target.avg_confidence, source.avg_confidence)
+    if source.needs_review:
+        target.needs_review = True
+        if source.review_reason and source.review_reason not in target.review_reason:
+            target.review_reason = f"{target.review_reason}; {source.review_reason}".strip("; ")
+
+
 def _merge_same_state(segments: list[Segment], gap_tolerance: float = 0.5) -> list[Segment]:
     if len(segments) <= 1:
         return segments
     result = [segments[0]]
     for seg in segments[1:]:
         if _can_merge(result[-1], seg, gap_tolerance):
-            result[-1].end_time = seg.end_time
-            result[-1].max_energy = max(result[-1].max_energy, seg.max_energy)
-            result[-1].avg_confidence = max(result[-1].avg_confidence, seg.avg_confidence)
-            if seg.needs_review:
-                result[-1].needs_review = True
-                if seg.review_reason and seg.review_reason not in result[-1].review_reason:
-                    result[-1].review_reason = f"{result[-1].review_reason}; {seg.review_reason}".strip("; ")
+            _absorb_segment(result[-1], seg)
         else:
             result.append(seg)
     return result
@@ -453,16 +455,13 @@ def _filter_short(
     min_static: float,
     gap_tolerance: float = 0.5,
     motion_absorb_energy_threshold: float = 12.0,
-    max_cumulative_absorb_s: float = float("inf"),
 ) -> list[Segment]:
     if not segments:
         return segments
 
     # Iteratively absorb short segments into neighbors until stable
-    # Guard: max iterations = segment count (each iteration absorbs at least one)
     max_iters = len(segments) + 1
     changed = True
-    cumulative_absorbed: dict[int, float] = {}
     while changed and max_iters > 0:
         max_iters -= 1
         changed = False
@@ -471,8 +470,6 @@ def _filter_short(
             dur = segments[i].end_time - segments[i].start_time
             is_dynamic = segments[i].state in ("DYNAMIC", "DYNAMIC_AUDIO")
             if is_dynamic and has_uncertain_yolo_evidence(segments[i]):
-                # Smoothing must not erase a conservative fallback before the
-                # subsequent activity refinement gets to inspect it.
                 i += 1
                 continue
             threshold = min_motion if is_dynamic else min_static
@@ -480,11 +477,7 @@ def _filter_short(
                 i += 1
                 continue
 
-            # If current is STATIC (< min_static)
             if not is_dynamic:
-                left_absorbed = cumulative_absorbed.get(id(segments[i - 1]), 0.0) if i > 0 else 0.0
-                right_absorbed = cumulative_absorbed.get(id(segments[i + 1]), 0.0) if i + 1 < len(segments) else 0.0
-                # 能量门控与累计吸收上限：静态段仅当相邻动态段能量充沛（max_energy >= 门限，或无能量标注的测试用例），或者停顿极短（<= gap_tolerance）时，且累计吸收时长未超过上限才允许被动态吸收
                 def _can_absorb_into(neighbor) -> bool:
                     if neighbor.state == "DYNAMIC_AUDIO" and neighbor.avg_confidence < 0.2 and neighbor.max_energy < motion_absorb_energy_threshold:
                         return dur <= min(1.5, gap_tolerance)
@@ -494,78 +487,32 @@ def _filter_short(
                         or dur <= gap_tolerance
                     )
 
-                can_absorb_left = (
-                    i > 0 and segments[i - 1].state in ("DYNAMIC", "DYNAMIC_AUDIO")
-                    and (left_absorbed + dur <= max_cumulative_absorb_s)
-                    and _can_absorb_into(segments[i - 1])
-                )
-                can_absorb_right = (
-                    i + 1 < len(segments) and segments[i + 1].state in ("DYNAMIC", "DYNAMIC_AUDIO")
-                    and (right_absorbed + dur <= max_cumulative_absorb_s)
-                    and _can_absorb_into(segments[i + 1])
-                )
-
-                if can_absorb_left:
-                    target = segments[i - 1]
-                    target.end_time = segments[i].end_time
-                    target.max_energy = max(target.max_energy, segments[i].max_energy)
-                    target.avg_confidence = max(target.avg_confidence, segments[i].avg_confidence)
-                    cumulative_absorbed[id(target)] = left_absorbed + dur
-                    if segments[i].needs_review:
-                        target.needs_review = True
-                        if segments[i].review_reason and segments[i].review_reason not in target.review_reason:
-                            target.review_reason = f"{target.review_reason}; {segments[i].review_reason}".strip("; ")
+                if i > 0 and segments[i - 1].state in ("DYNAMIC", "DYNAMIC_AUDIO") and _can_absorb_into(segments[i - 1]):
+                    _absorb_segment(segments[i - 1], segments[i])
                     segments.pop(i)
                     changed = True
                     continue
-                elif can_absorb_right:
-                    target = segments[i + 1]
-                    target.start_time = segments[i].start_time
-                    target.max_energy = max(target.max_energy, segments[i].max_energy)
-                    target.avg_confidence = max(target.avg_confidence, segments[i].avg_confidence)
-                    cumulative_absorbed[id(target)] = right_absorbed + dur
-                    if segments[i].needs_review:
-                        target.needs_review = True
-                        if segments[i].review_reason and segments[i].review_reason not in target.review_reason:
-                            target.review_reason = f"{target.review_reason}; {segments[i].review_reason}".strip("; ")
+                if i + 1 < len(segments) and segments[i + 1].state in ("DYNAMIC", "DYNAMIC_AUDIO") and _can_absorb_into(segments[i + 1]):
+                    _absorb_segment(segments[i + 1], segments[i], extend_left=True)
                     segments.pop(i)
                     changed = True
                     continue
-                else:
-                    # 两侧动态段皆为微弱低能量（如睡觉微动/噪点），或已达到最大吸收上限，严禁吞噬中间的静态段！静态段必须保留以供抽帧
-                    i += 1
-                    continue
+                i += 1
+                continue
 
-            # If current is DYNAMIC (< min_motion)
-            # Try absorb left: merge into prev static segment
             if i > 0 and segments[i - 1].state != segments[i].state:
-                segments[i - 1].end_time = segments[i].end_time
-                segments[i - 1].max_energy = max(segments[i - 1].max_energy, segments[i].max_energy)
-                segments[i - 1].avg_confidence = max(segments[i - 1].avg_confidence, segments[i].avg_confidence)
-                if segments[i].needs_review:
-                    segments[i - 1].needs_review = True
-                    if segments[i].review_reason and segments[i].review_reason not in segments[i - 1].review_reason:
-                        segments[i - 1].review_reason = f"{segments[i - 1].review_reason}; {segments[i].review_reason}".strip("; ")
+                _absorb_segment(segments[i - 1], segments[i])
                 segments.pop(i)
                 changed = True
                 continue
-
-            # Try absorb right: merge into next static segment
             if i + 1 < len(segments) and segments[i + 1].state != segments[i].state:
-                segments[i + 1].start_time = segments[i].start_time
-                segments[i + 1].max_energy = max(segments[i + 1].max_energy, segments[i].max_energy)
-                segments[i + 1].avg_confidence = max(segments[i + 1].avg_confidence, segments[i].avg_confidence)
-                if segments[i].needs_review:
-                    segments[i + 1].needs_review = True
-                    if segments[i].review_reason and segments[i].review_reason not in segments[i + 1].review_reason:
-                        segments[i + 1].review_reason = f"{segments[i + 1].review_reason}; {segments[i].review_reason}".strip("; ")
+                _absorb_segment(segments[i + 1], segments[i], extend_left=True)
                 segments.pop(i)
                 changed = True
                 continue
 
             i += 1
 
-        # Re-merge adjacent same-state segments
         if changed:
             segments = _merge_same_state(segments, gap_tolerance)
 
@@ -592,48 +539,30 @@ def build_audio_gated_segments(
     and post_roll. The remaining spans are marked STATIC, producing a contiguous timeline
     covering [file_start_offset, file_start_offset + file_duration].
     """
-    if not audio_events or file_duration <= 0:
-        return [
-            Segment(
-                start_time=file_start_offset,
-                end_time=file_start_offset + max(0.0, file_duration),
-                state="STATIC",
-                source_file=filepath,
-                file_start_offset=file_start_offset,
-                max_energy=0.0,
-                avg_confidence=0.0,
-                needs_review=False,
-                review_reason="",
-            )
-        ]
+    def _make_seg(s: float, e: float, state: str = "STATIC", reason: str = "") -> Segment:
+        return Segment(
+            start_time=file_start_offset + s,
+            end_time=file_start_offset + e,
+            state=state,
+            source_file=filepath,
+            file_start_offset=file_start_offset,
+            review_reason=reason,
+        )
 
-    # Normalize intervals with pre_roll / post_roll, clamped to [0, file_duration]
+    if not audio_events or file_duration <= 0:
+        return [_make_seg(0.0, max(0.0, file_duration))]
+
     intervals = []
     for ev in audio_events:
-        ev_s = float(ev[0])
-        ev_e = float(ev[1])
-        s = max(0.0, ev_s - pre_roll)
-        e = min(file_duration, ev_e + post_roll)
+        s = max(0.0, float(ev[0]) - pre_roll)
+        e = min(file_duration, float(ev[1]) + post_roll)
         if e > s:
             intervals.append((s, e))
 
     if not intervals:
-        return [
-            Segment(
-                start_time=file_start_offset,
-                end_time=file_start_offset + file_duration,
-                state="STATIC",
-                source_file=filepath,
-                file_start_offset=file_start_offset,
-                max_energy=0.0,
-                avg_confidence=0.0,
-                needs_review=False,
-                review_reason="",
-            )
-        ]
+        return [_make_seg(0.0, file_duration)]
 
     intervals.sort(key=lambda x: x[0])
-    # Merge overlapping or close intervals
     merged_intervals = []
     cur_s, cur_e = intervals[0]
     for nxt_s, nxt_e in intervals[1:]:
@@ -644,53 +573,16 @@ def build_audio_gated_segments(
             cur_s, cur_e = nxt_s, nxt_e
     merged_intervals.append((cur_s, cur_e))
 
-    # Construct alternating STATIC and DYNAMIC_AUDIO segments
     segments: list[Segment] = []
     last_end = 0.0
     for a_s, a_e in merged_intervals:
         if a_s > last_end:
-            segments.append(
-                Segment(
-                    start_time=file_start_offset + last_end,
-                    end_time=file_start_offset + a_s,
-                    state="STATIC",
-                    source_file=filepath,
-                    file_start_offset=file_start_offset,
-                    max_energy=0.0,
-                    avg_confidence=0.0,
-                    needs_review=False,
-                    review_reason="",
-                )
-            )
-        segments.append(
-            Segment(
-                start_time=file_start_offset + a_s,
-                end_time=file_start_offset + a_e,
-                state="DYNAMIC_AUDIO",
-                source_file=filepath,
-                file_start_offset=file_start_offset,
-                max_energy=0.0,
-                avg_confidence=0.0,
-                needs_review=False,
-                review_reason="AUDIO_ACTIVITY_ONLY",
-            )
-        )
+            segments.append(_make_seg(last_end, a_s))
+        segments.append(_make_seg(a_s, a_e, "DYNAMIC_AUDIO", "AUDIO_ACTIVITY_ONLY"))
         last_end = a_e
 
     if last_end < file_duration:
-        segments.append(
-            Segment(
-                start_time=file_start_offset + last_end,
-                end_time=file_start_offset + file_duration,
-                state="STATIC",
-                source_file=filepath,
-                file_start_offset=file_start_offset,
-                max_energy=0.0,
-                avg_confidence=0.0,
-                needs_review=False,
-                review_reason="",
-            )
-        )
+        segments.append(_make_seg(last_end, file_duration))
 
     return segments
 

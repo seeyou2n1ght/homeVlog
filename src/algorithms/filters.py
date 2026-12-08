@@ -50,11 +50,6 @@ class EmaBackgroundModel:
         self.background: np.ndarray | None = None
         self.prev_frame: np.ndarray | None = None
 
-    def reset(self) -> None:
-        """Reset background model and previous frame cache."""
-        self.background = None
-        self.prev_frame = None
-
     def update(self, gray_roi: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Update EMA background model with incoming grayscale ROI frame.
@@ -147,13 +142,6 @@ class SpatialGridMotionFilter:
         self.noise_floor_grid = np.full((self.grid_rows, self.grid_cols), self.base_noise_thresh, dtype=np.float32)
         self.cell_energies = np.zeros((self.grid_rows, self.grid_cols), dtype=np.float32)
         self.active_grid = np.zeros((self.grid_rows, self.grid_cols), dtype=bool)
-
-    def reset(self) -> None:
-        """Reset internal grid state and noise floors."""
-        self.confidence_grid.fill(0.0)
-        self.noise_floor_grid.fill(self.base_noise_thresh)
-        self.cell_energies.fill(0.0)
-        self.active_grid.fill(False)
 
     def extract_grid_energies(self, saliency_map: np.ndarray) -> np.ndarray:
         """Partition saliency map into grid_rows x grid_cols and compute per-cell mean energy."""
@@ -342,15 +330,6 @@ class AudioEnergyVAD:
         self.min_speech_duration = float(min_speech_duration)
         self.enabled = bool(enabled)
 
-    def compute_rms_dbfs(self, samples: np.ndarray) -> tuple[float, float]:
-        """Compute RMS energy and dBFS for a 1D audio sample array."""
-        if samples.size == 0:
-            return 0.0, -140.0
-        s = samples.astype(np.float32)
-        rms = float(np.sqrt(np.mean(s ** 2)))
-        dbfs = float(20.0 * np.log10(rms + 1e-7))
-        return rms, dbfs
-
     def compute_dbfs_windows(
         self, audio: np.ndarray, start_offset: float = 0.0
     ) -> tuple[np.ndarray, np.ndarray, float]:
@@ -367,7 +346,8 @@ class AudioEnergyVAD:
         n_windows = n_samples // w_size
 
         if n_windows == 0:
-            rms, dbfs = self.compute_rms_dbfs(audio)
+            s = audio.astype(np.float32)
+            dbfs = float(20.0 * np.log10(float(np.sqrt(np.mean(s ** 2))) + 1e-7))
             return (
                 np.array([start_offset], dtype=np.float32),
                 np.array([dbfs], dtype=np.float32),
@@ -388,24 +368,15 @@ class AudioEnergyVAD:
         self, audio: np.ndarray, start_offset: float = 0.0
     ) -> tuple[list[tuple[float, float, str]], dict]:
         """Detect active audio event intervals from raw mono float32 audio buffer."""
+        empty_stats = {"noise_floor_db": -140.0, "total_windows": 0, "active_windows": 0, "events_count": 0}
         if not self.enabled or audio.size == 0:
-            return [], {
-                "noise_floor_db": -140.0,
-                "total_windows": 0,
-                "active_windows": 0,
-                "events_count": 0,
-            }
+            return [], empty_stats
 
         timestamps, dbfs_vec, noise_floor_db = self.compute_dbfs_windows(
             audio, start_offset=start_offset
         )
         if dbfs_vec.size == 0:
-            return [], {
-                "noise_floor_db": -140.0,
-                "total_windows": 0,
-                "active_windows": 0,
-                "events_count": 0,
-            }
+            return [], empty_stats
 
         effective_min_dbfs = max(self.min_dbfs, -38.0) if noise_floor_db < -60.0 else self.min_dbfs
         is_relative_active = (dbfs_vec >= (noise_floor_db + self.noise_margin_db)) & (
@@ -467,21 +438,10 @@ def _median_filter(signal: list[float], window: int) -> list[float]:
     """时域中值滤波。"""
     if window < 3:
         return signal
+    from numpy.lib.stride_tricks import sliding_window_view
     arr = np.array(signal, dtype=np.float32)
-    pad_width = window // 2
-    padded = np.pad(arr, pad_width, mode="edge")
-    try:
-        from numpy.lib.stride_tricks import sliding_window_view
-        windows = sliding_window_view(padded, window)
-        return np.median(windows, axis=1).tolist()
-    except ImportError:
-        n = len(arr)
-        result = np.empty_like(arr)
-        for i in range(n):
-            left = max(0, i - pad_width)
-            right = min(n, i + pad_width + 1)
-            result[i] = np.median(arr[left:right])
-        return result.tolist()
+    padded = np.pad(arr, window // 2, mode="edge")
+    return np.median(sliding_window_view(padded, window), axis=1).tolist()
 
 
 def _smooth_labels(

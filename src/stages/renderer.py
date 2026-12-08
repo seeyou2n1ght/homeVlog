@@ -126,8 +126,63 @@ class VirtualConcatPlan:
     source_duration: float = 0.0
 
 
+def _safe_load_config(config: dict | None) -> dict:
+    if config is not None:
+        return config
+    try:
+        from src.core.config import load_config
+        return load_config()
+    except Exception:
+        return {}
+
+
+def _hw_decode_input_args(encoder: str) -> list[str]:
+    if encoder == "nv":
+        return ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    if encoder == "qsv":
+        return ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
+    return []
+
+
 def _ffconcat_path(path: str | Path) -> str:
     return str(Path(path).resolve()).replace("\\", "/").replace("'", r"'\''")
+
+
+def _append_ffconcat_entry(lines: list[str], escaped: str, start: float, end: float, duration: float | None = None) -> float:
+    start = max(0.0, start)
+    dur = max(0.04, (end - start) if duration is None else duration)
+    end_adj = max(start + 0.04, end)
+    lines.extend([
+        f"file '{escaped}'",
+        f"inpoint {start:.6f}",
+        f"outpoint {end_adj:.6f}",
+        f"duration {dur:.6f}",
+    ])
+    return dur
+
+
+def _coalesce_ranges(ranges: list[list[float]], gap_limit: float, window_limit: float) -> list[list[float]]:
+    windows: list[list[float]] = []
+    for start, end in ranges:
+        if windows and start - windows[-1][1] <= gap_limit and end - windows[-1][0] <= window_limit:
+            windows[-1][1] = end
+        else:
+            windows.append([start, end])
+    return windows
+
+
+def _clone_segment(seg, *, input_index: int | None = None, start: float, end: float):
+    from src.stages.timeline import TimelineSegment
+    return TimelineSegment(
+        filepath=seg.filepath,
+        input_index=seg.input_index if input_index is None else input_index,
+        start_in_file=start,
+        end_in_file=end,
+        state=seg.state,
+        duration=end - start,
+        max_energy=seg.max_energy,
+        avg_confidence=seg.avg_confidence,
+    )
 
 
 def build_virtual_concat_plan(
@@ -137,12 +192,8 @@ def build_virtual_concat_plan(
     dynamic_coalesce_gap_s: float = 120.0,
     dynamic_window_max_s: float = 600.0,
 ) -> VirtualConcatPlan:
-    """Build a concat-demuxer EDL for a single source file.
-
-    The EDL is intentionally text-only.  No candidate frames are written to
-    disk.  Declared durations make the virtual input PTS match the original
-    per-file PTS even though static source windows contain only a few frames.
-    """
+    """Build a concat-demuxer EDL for a pure-static single source file."""
+    _ = dynamic_coalesce_gap_s, dynamic_window_max_s
     files = {str(seg.filepath) for seg in timeline}
     if len(files) != 1:
         raise ValueError("virtual concat rendering requires exactly one source file")
@@ -150,75 +201,15 @@ def build_virtual_concat_plan(
     escaped = _ffconcat_path(source)
     sample_window = max(0.08, float(static_sample_window_s))
     lines = ["ffconcat version 1.0"]
-    entries = 0
-    static_entries = 0
-
-    def add_entry(start: float, end: float, duration: float) -> None:
-        nonlocal entries
-        start = max(0.0, start)
-        end = max(start + 0.04, end)
-        lines.extend([
-            f"file '{escaped}'",
-            f"inpoint {start:.6f}",
-            f"outpoint {end:.6f}",
-            f"duration {max(0.04, duration):.6f}",
-        ])
-        entries += 1
-
-    # Reopening a remote camera file for every small motion island is slower
-    # than decoding a short static gap.  Merge nearby motion ranges into a
-    # bounded full-frame window; uncovered static spans need one visual sample
-    # because their final display duration is at most two seconds.
-    dynamic_ranges = [
-        [float(seg.start_in_file), float(seg.end_in_file)]
-        for seg in timeline
-        if seg.state in ACTIVE_STATES
-    ]
-
-    windows: list[list[float]] = []
-    gap_limit = max(0.0, float(dynamic_coalesce_gap_s))
-    window_limit = max(1.0, float(dynamic_window_max_s))
-    for start, end in dynamic_ranges:
-        if (
-            windows
-            and start - windows[-1][1] <= gap_limit
-            and end - windows[-1][0] <= window_limit
-        ):
-            windows[-1][1] = end
-        else:
-            windows.append([start, end])
-
     coverage_start = float(timeline[0].start_in_file)
     coverage_end = float(timeline[-1].end_in_file)
-    cursor = coverage_start
-
-    def add_static(start: float, end: float) -> None:
-        nonlocal static_entries
-        duration = end - start
-        if duration <= 0.001:
-            return
-        # Seek around the midpoint so the decoder has a keyframe on either
-        # side of the requested interval.  The declared duration retains the
-        # whole static wall-clock interval; only this small source window is
-        # actually decoded.  Starting exactly at a segment boundary can land
-        # after the first packet's DTS and make concatdec_select discard it.
-        midpoint = start + duration * 0.5
-        # Camera GOPs can exceed four seconds.  A ten-second representative
-        # window guarantees an in-range decoded frame after hardware seek;
-        # shorter windows intermittently produced empty static branches.
-        half_window = min(duration * 0.5, max(5.0, sample_window * 0.5))
-        source_start = max(start, midpoint - half_window)
-        source_end = min(end, midpoint + half_window)
-        add_entry(source_start, max(source_start + 0.04, source_end), duration)
-        static_entries += 1
-
-    for start, end in windows:
-        add_static(cursor, start)
-        add_entry(start, end, end - start)
-        cursor = end
-    add_static(cursor, coverage_end)
-
-    return VirtualConcatPlan("\n".join(lines) + "\n", entries, static_entries)
+    duration = coverage_end - coverage_start
+    if duration <= 0.001:
+        return VirtualConcatPlan("\n".join(lines) + "\n", 0, 0)
+    midpoint = coverage_start + duration * 0.5
+    half_window = min(duration * 0.5, max(5.0, sample_window * 0.5))
+    _append_ffconcat_entry(lines, escaped, max(coverage_start, midpoint - half_window), min(coverage_end, midpoint + half_window), duration)
+    return VirtualConcatPlan("\n".join(lines) + "\n", 1, 1)
 
 
 def build_compact_virtual_concat_plan(
@@ -228,15 +219,8 @@ def build_compact_virtual_concat_plan(
     dynamic_coalesce_gap_s: float = 120.0,
     dynamic_window_max_s: float = 600.0,
 ) -> VirtualConcatPlan:
-    """Build a compact mixed-file EDL and its virtual-to-source timeline map.
-
-    Unlike ``build_virtual_concat_plan``, static gaps do not create artificial
-    timestamp jumps.  The demuxer timeline contains only decoded media; the
-    paired source timeline remains the authority for display duration, audio
-    trims and wall-clock mapping.
-    """
+    """Build a compact mixed-file EDL and its virtual-to-source timeline map."""
     from copy import deepcopy
-    from src.stages.timeline import TimelineSegment
 
     files = {str(seg.filepath) for seg in timeline}
     if len(files) != 1:
@@ -244,50 +228,28 @@ def build_compact_virtual_concat_plan(
     source = str(source_override) if source_override is not None else next(iter(files))
     escaped = _ffconcat_path(source)
     lines = ["ffconcat version 1.0"]
-    mapped: list[TimelineSegment] = []
-    source_segments: list[TimelineSegment] = []
+    mapped = []
+    source_segments = []
     entries = 0
     static_entries = 0
-    virtual_cursor = 0.0
-
-    dynamic_ranges = [
-        [float(seg.start_in_file), float(seg.end_in_file)]
-        for seg in timeline
-        if seg.state in ACTIVE_STATES
-    ]
-
-    windows: list[list[float]] = []
-    gap_limit = max(0.0, float(dynamic_coalesce_gap_s))
-    window_limit = max(1.0, float(dynamic_window_max_s))
-    for start, end in dynamic_ranges:
-        if windows and start - windows[-1][1] <= gap_limit and end - windows[-1][0] <= window_limit:
-            windows[-1][1] = end
-        else:
-            windows.append([start, end])
+    windows = _coalesce_ranges(
+        [[float(seg.start_in_file), float(seg.end_in_file)] for seg in timeline if seg.state in ACTIVE_STATES],
+        max(0.0, float(dynamic_coalesce_gap_s)),
+        max(1.0, float(dynamic_window_max_s)),
+    )
 
     def add_descriptor(start: float, end: float) -> None:
         nonlocal entries
-        duration = max(0.04, end - start)
-        lines.extend([
-            f"file '{escaped}'",
-            f"inpoint {start:.6f}",
-            f"outpoint {end:.6f}",
-            f"duration {duration:.6f}",
-        ])
+        _append_ffconcat_entry(lines, escaped, start, end)
         entries += 1
 
-    # Some camera MP4s keep the first repeated-file entry on the source PTS
-    # axis when its inpoint is far from zero.  A tiny zero-origin anchor makes
-    # all following concat offsets deterministic; no output segment consumes
-    # the anchor itself.
     anchor_duration = 10.0
     add_descriptor(0.0, anchor_duration)
     virtual_cursor = anchor_duration
 
     def intersecting(start: float, end: float):
         for seg in timeline:
-            a = max(start, float(seg.start_in_file))
-            b = min(end, float(seg.end_in_file))
+            a, b = max(start, float(seg.start_in_file)), min(end, float(seg.end_in_file))
             if b > a + 1e-4:
                 yield seg, a, b
 
@@ -300,16 +262,7 @@ def build_compact_virtual_concat_plan(
             src = deepcopy(seg)
             src.start_in_file, src.end_in_file, src.duration = a, b, b - a
             source_segments.append(src)
-            mapped.append(TimelineSegment(
-                filepath=seg.filepath,
-                input_index=seg.input_index,
-                start_in_file=virtual_cursor + (a - start),
-                end_in_file=virtual_cursor + (b - start),
-                state=seg.state,
-                duration=b - a,
-                max_energy=seg.max_energy,
-                avg_confidence=seg.avg_confidence,
-            ))
+            mapped.append(_clone_segment(seg, start=virtual_cursor + (a - start), end=virtual_cursor + (b - start)))
         virtual_cursor += end - start
 
     def add_static_gap(start: float, end: float) -> None:
@@ -321,14 +274,10 @@ def build_compact_virtual_concat_plan(
             return
         midpoint = start + (end - start) * 0.5
         half = min((end - start) * 0.5, max(5.0, float(static_sample_window_s) * 0.5))
-        sample_start = max(start, midpoint - half)
-        sample_end = min(end, midpoint + half)
+        sample_start, sample_end = max(start, midpoint - half), min(end, midpoint + half)
         sample_duration = max(0.04, sample_end - sample_start)
         add_descriptor(sample_start, sample_end)
         static_entries += 1
-        # Normalization merges adjacent equal states, so an uncovered gap is
-        # normally one static segment.  Split the sample proportionally if a
-        # historical row still contains multiple adjacent static fragments.
         total_source = sum(b - a for _, a, b in covered)
         local_cursor = virtual_cursor
         for seg, a, b in covered:
@@ -336,21 +285,11 @@ def build_compact_virtual_concat_plan(
             src = deepcopy(seg)
             src.start_in_file, src.end_in_file, src.duration = a, b, b - a
             source_segments.append(src)
-            mapped.append(TimelineSegment(
-                filepath=seg.filepath,
-                input_index=seg.input_index,
-                start_in_file=local_cursor,
-                end_in_file=local_cursor + share,
-                state=seg.state,
-                duration=share,
-                max_energy=seg.max_energy,
-                avg_confidence=seg.avg_confidence,
-            ))
+            mapped.append(_clone_segment(seg, start=local_cursor, end=local_cursor + share))
             local_cursor += share
         virtual_cursor += sample_duration
 
-    coverage_start = float(timeline[0].start_in_file)
-    coverage_end = float(timeline[-1].end_in_file)
+    coverage_start, coverage_end = float(timeline[0].start_in_file), float(timeline[-1].end_in_file)
     cursor = coverage_start
     for start, end in windows:
         add_static_gap(cursor, start)
@@ -361,8 +300,7 @@ def build_compact_virtual_concat_plan(
     return VirtualConcatPlan(
         "\n".join(lines) + "\n", entries, static_entries,
         tuple(mapped), tuple(source_segments),
-        virtual_cursor,
-        max(0.0, coverage_end - coverage_start),
+        virtual_cursor, max(0.0, coverage_end - coverage_start),
     )
 
 
@@ -438,29 +376,12 @@ def build_night_sparse_plan(
             return None
 
     if not has_dense:
-        mapped = tuple(
-            TimelineSegment(
-                filepath=seg.filepath,
-                input_index=0,
-                start_in_file=float(seg.start_in_file),
-                end_in_file=float(seg.end_in_file),
-                state=seg.state,
-                duration=float(seg.end_in_file) - float(seg.start_in_file),
-                max_energy=seg.max_energy,
-                avg_confidence=seg.avg_confidence,
-            )
-            for seg in timeline
-        )
+        mapped = tuple(_clone_segment(seg, input_index=0, start=float(seg.start_in_file), end=float(seg.end_in_file)) for seg in timeline)
         source_segments = tuple(deepcopy(seg) for seg in timeline)
         return NightSparsePlan(
-            edl_text=None,
-            has_dense=False,
-            sparse_input_index=0,
-            sparse_segments=sparse_count,
-            sparse_source_duration=sparse_dur,
-            total_source_duration=total_dur,
-            mapped_timeline=mapped,
-            source_timeline=source_segments,
+            edl_text=None, has_dense=False, sparse_input_index=0,
+            sparse_segments=sparse_count, sparse_source_duration=sparse_dur,
+            total_source_duration=total_dur, mapped_timeline=mapped, source_timeline=source_segments,
         )
 
     source = str(source_override) if source_override is not None else next(iter(files))
@@ -468,7 +389,6 @@ def build_night_sparse_plan(
     gap_limit = max(0.0, float(dynamic_coalesce_gap_s))
     window_limit = max(1.0, float(dynamic_window_max_s))
 
-    # Coalesce contiguous dense segments into compact windows without crossing sparse spans.
     windows: list[list[float]] = []
     seg_window_idx: dict[int, int] = {}
     last_was_dense = False
@@ -476,14 +396,8 @@ def build_night_sparse_plan(
         if is_sparse:
             last_was_dense = False
             continue
-        s = max(0.0, float(seg.start_in_file))
-        e = max(s, float(seg.end_in_file))
-        if (
-            last_was_dense
-            and windows
-            and s - windows[-1][1] <= gap_limit
-            and max(e, windows[-1][1]) - windows[-1][0] <= window_limit
-        ):
+        s, e = max(0.0, float(seg.start_in_file)), max(max(0.0, float(seg.start_in_file)), float(seg.end_in_file))
+        if last_was_dense and windows and s - windows[-1][1] <= gap_limit and max(e, windows[-1][1]) - windows[-1][0] <= window_limit:
             windows[-1][1] = max(windows[-1][1], e)
         else:
             windows.append([s, e])
@@ -492,66 +406,30 @@ def build_night_sparse_plan(
 
     lines = ["ffconcat version 1.0"]
     virtual_cursor = 0.0
-
-    def _add_desc(start: float, end: float) -> float:
-        duration = max(0.04, end - start)
-        end_adj = start + duration
-        lines.extend([
-            f"file '{escaped}'",
-            f"inpoint {start:.6f}",
-            f"outpoint {end_adj:.6f}",
-            f"duration {duration:.6f}",
-        ])
-        return duration
-
-    # Keep the deterministic zero-origin anchor when the first dense window is offset from 0.
     if windows and windows[0][0] > 1e-3:
-        virtual_cursor += _add_desc(0.0, 10.0)
+        virtual_cursor += _append_ffconcat_entry(lines, escaped, 0.0, 10.0)
 
     window_cursors: list[tuple[float, float]] = []
     for w_start, w_end in windows:
         window_cursors.append((w_start, virtual_cursor))
-        virtual_cursor += _add_desc(w_start, w_end)
+        virtual_cursor += _append_ffconcat_entry(lines, escaped, w_start, w_end)
 
-    mapped_list: list[TimelineSegment] = []
-    source_list: list[TimelineSegment] = []
+    mapped_list = []
+    source_list = []
     for idx_seg, (seg, is_sparse) in enumerate(zip(timeline, is_sparse_flags)):
         source_list.append(deepcopy(seg))
         a = max(0.0, float(seg.start_in_file))
         b = max(a, float(seg.end_in_file))
         if is_sparse:
-            mapped_list.append(TimelineSegment(
-                filepath=seg.filepath,
-                input_index=1,
-                start_in_file=a,
-                end_in_file=b,
-                state=seg.state,
-                duration=b - a,
-                max_energy=seg.max_energy,
-                avg_confidence=seg.avg_confidence,
-            ))
+            mapped_list.append(_clone_segment(seg, input_index=1, start=a, end=b))
         else:
             w_start, w_cursor = window_cursors[seg_window_idx[idx_seg]]
-            mapped_list.append(TimelineSegment(
-                filepath=seg.filepath,
-                input_index=0,
-                start_in_file=w_cursor + (a - w_start),
-                end_in_file=w_cursor + (b - w_start),
-                state=seg.state,
-                duration=b - a,
-                max_energy=seg.max_energy,
-                avg_confidence=seg.avg_confidence,
-            ))
+            mapped_list.append(_clone_segment(seg, input_index=0, start=w_cursor + (a - w_start), end=w_cursor + (b - w_start)))
 
     return NightSparsePlan(
-        edl_text="\n".join(lines) + "\n",
-        has_dense=True,
-        sparse_input_index=1,
-        sparse_segments=sparse_count,
-        sparse_source_duration=sparse_dur,
-        total_source_duration=total_dur,
-        mapped_timeline=tuple(mapped_list),
-        source_timeline=tuple(source_list),
+        edl_text="\n".join(lines) + "\n", has_dense=True, sparse_input_index=1,
+        sparse_segments=sparse_count, sparse_source_duration=sparse_dur,
+        total_source_duration=total_dur, mapped_timeline=tuple(mapped_list), source_timeline=tuple(source_list),
     )
 
 
@@ -561,29 +439,13 @@ def _build_night_sparse_input_args(
     descriptor_path: Path | None,
     video_source: str,
     has_audio: bool,
-    cpu_decode_threads: int = 0,
 ) -> list[str]:
     """Assemble FFmpeg per-input arguments for night-sparse batch rendering."""
+    hw_args = _hw_decode_input_args(encoder)
     args: list[str] = []
     if has_dense and descriptor_path is not None:
-        args += ["-fflags", "+genpts", "-segment_time_metadata", "1", "-f", "concat", "-safe", "0"]
-        if encoder == "nv":
-            args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-        elif encoder == "qsv":
-            args += ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-        elif encoder == "cpu_nvenc" and cpu_decode_threads > 0:
-            args += ["-threads", str(cpu_decode_threads)]
-        args += ["-i", str(descriptor_path)]
-
-    args += ["-fflags", "+genpts", "-discard", "nokey"]
-    if encoder == "nv":
-        args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-    elif encoder == "qsv":
-        args += ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-    elif encoder == "cpu_nvenc" and cpu_decode_threads > 0:
-        args += ["-threads", str(cpu_decode_threads)]
-    args += ["-i", video_source]
-
+        args += ["-fflags", "+genpts", "-segment_time_metadata", "1", "-f", "concat", "-safe", "0", *hw_args, "-i", str(descriptor_path)]
+    args += ["-fflags", "+genpts", "-discard", "nokey", *hw_args, "-i", video_source]
     if has_audio:
         args += ["-i", video_source]
     return args
@@ -738,43 +600,23 @@ def _stage_source_for_render(
         return None
 
 
-def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cfg, out_cfg, audio_cfg, date, cam_index, rows, *, config=None, inspect_only=False, cache_observer=None, cpu_decode=False, inspect_fallback=False):
+def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cfg, out_cfg, audio_cfg, date, cam_index, rows, *, config=None, inspect_only=False, cache_observer=None, inspect_fallback=False):
     from copy import deepcopy
-    from src.core.config import load_config
-    cfg = config
-    if cfg is None:
-        try:
-            cfg = load_config()
-        except Exception:
-            cfg = {}
+    cfg = _safe_load_config(config)
     render_cfg = cfg.get("render", {})
-    if enc_for_batch == "nv" and cpu_decode:
-        enc_for_batch = "cpu_nvenc"
 
-    batch_copy = deepcopy(batch_segs)
-    # A few historical DB rows contain a tiny leading interval overlapping the
-    # following full static interval.  Rendering those twice shifts the EDL
-    # PTS and causes duration validation failures; clipping is lossless for the
-    # covered source axis and keeps the final frame closed.
-    batch_copy = _normalize_file_timeline(batch_copy)
+    batch_copy = _normalize_file_timeline(deepcopy(batch_segs))
     files = list(dict.fromkeys(s.filepath for s in batch_copy))
     _reindex_timeline(batch_copy, files)
 
-    if enc_for_batch == "nv":
-        scale_mode = "cuda_passthrough"
-    elif enc_for_batch == "qsv":
-        scale_mode = "qsv"
-    else:
-        scale_mode = "cpu"
-
+    scale_mode = "cuda_passthrough" if enc_for_batch == "nv" else ("qsv" if enc_for_batch == "qsv" else "cpu")
     has_dynamic = any(s.state in ACTIVE_STATES for s in batch_copy)
     all_dynamic = bool(batch_copy) and all(s.state in ACTIVE_STATES for s in batch_copy)
+    has_file_audio = any(r.get("has_audio") for r in rows if r.get("filepath") in files)
+    sample_window_s = render_cfg.get("static_sample_window_s", 10.0)
+    coalesce_gap_s = render_cfg.get("dynamic_coalesce_gap_s", 20.0)
+    window_max_s = render_cfg.get("dynamic_window_max_s", 600.0)
 
-    # Mixed EDL stays behind its own rollout switch.  The continuous sparse
-    # filter remains the conservative fallback when a platform cannot preserve
-    # concat-demuxer timestamps accurately.
-    # A sub-frame active tail may contain no frame on the virtual input clock.
-    # The continuous graph extends the trim by one tick on its padded input.
     tail = batch_copy[-1] if batch_copy else None
     needs_dense_tail = tail is not None and tail.state in ACTIVE_STATES and (
         tail.end_in_file - tail.start_in_file < (1 / fps) - 1e-9
@@ -787,35 +629,21 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
         and not needs_dense_tail
         and (not has_dynamic or bool(render_cfg.get("virtual_concat_mixed_enabled", False)))
     )
-    virtual_mixed = virtual_enabled and has_dynamic
     prebuilt_plan = None
-    if virtual_mixed:
+    if virtual_enabled and has_dynamic:
         prebuilt_plan = build_compact_virtual_concat_plan(
-            batch_copy,
-            static_sample_window_s=render_cfg.get("static_sample_window_s", 10.0),
-            dynamic_coalesce_gap_s=render_cfg.get("dynamic_coalesce_gap_s", 20.0),
-            dynamic_window_max_s=render_cfg.get("dynamic_window_max_s", 600.0),
+            batch_copy, static_sample_window_s=sample_window_s,
+            dynamic_coalesce_gap_s=coalesce_gap_s, dynamic_window_max_s=window_max_s,
         )
-        # 排除仅用于在 EDL 首部保持绝对时间轴对齐的 10.0s anchor 开销，真实评估有效解码覆盖率
-        anchor_overhead = 10.0
-        effective_decoded = max(0.0, prebuilt_plan.decoded_duration - anchor_overhead)
+        effective_decoded = max(0.0, prebuilt_plan.decoded_duration - 10.0)
         decode_ratio = effective_decoded / max(0.001, prebuilt_plan.source_duration)
         max_ratio = float(render_cfg.get("virtual_concat_max_decode_ratio", 0.80))
         if decode_ratio > max_ratio:
-            logger.info(
-                "virtual concat batch %d skipped: decode coverage %.1f%% exceeds %.1f%%",
-                bi, decode_ratio * 100.0, max_ratio * 100.0,
-            )
+            logger.info("virtual concat batch %d skipped: decode coverage %.1f%% exceeds %.1f%%",
+                        bi, decode_ratio * 100.0, max_ratio * 100.0)
             virtual_enabled = False
-            virtual_mixed = False
             prebuilt_plan = None
-    if virtual_mixed:
-        if enc_for_batch == "nv":
-            scale_mode = "cuda_passthrough"
-        elif enc_for_batch == "qsv":
-            scale_mode = "qsv"
-        else:
-            scale_mode = "cpu"
+
     descriptor_path = None
     staged_source = None
     input_args = None
@@ -825,10 +653,8 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
     if virtual_enabled:
         plan_builder = build_compact_virtual_concat_plan if has_dynamic else build_virtual_concat_plan
         plan = prebuilt_plan or plan_builder(
-            batch_copy,
-            static_sample_window_s=render_cfg.get("static_sample_window_s", 0.25),
-            dynamic_coalesce_gap_s=render_cfg.get("dynamic_coalesce_gap_s", 20.0),
-            dynamic_window_max_s=render_cfg.get("dynamic_window_max_s", 600.0),
+            batch_copy, static_sample_window_s=sample_window_s,
+            dynamic_coalesce_gap_s=coalesce_gap_s, dynamic_window_max_s=window_max_s,
         )
         descriptor_path = TEMP_DIR / "runtime" / f"_edl_batch{bi}_{date}_cam{cam_index}.ffconcat"
 
@@ -837,55 +663,34 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
             descriptor_path.parent.mkdir(parents=True, exist_ok=True)
             if render_cfg.get("local_staging_enabled", True):
                 staged_source = _stage_source_for_render(files[0], pin=True)
-            execution_plan = plan_builder(
-                batch_copy,
-                static_sample_window_s=render_cfg.get("static_sample_window_s", 0.25),
-                source_override=staged_source,
-                dynamic_coalesce_gap_s=render_cfg.get("dynamic_coalesce_gap_s", 20.0),
-                dynamic_window_max_s=render_cfg.get("dynamic_window_max_s", 600.0),
+            edl_text = (
+                plan_builder(
+                    batch_copy, static_sample_window_s=sample_window_s, source_override=staged_source,
+                    dynamic_coalesce_gap_s=coalesce_gap_s, dynamic_window_max_s=window_max_s,
+                ).text if staged_source is not None else plan.text
             )
-            descriptor_path.write_text(execution_plan.text, encoding="utf-8")
-            if any(r.get("has_audio") for r in rows if r.get("filepath") in files):
-                audio_src = str(staged_source) if staged_source is not None else files[0]
-                if len(input_args) >= 2 and input_args[-2] == "-i":
-                    input_args[-1] = audio_src
+            descriptor_path.write_text(edl_text, encoding="utf-8")
+            if has_file_audio and len(input_args) >= 2 and input_args[-2] == "-i":
+                input_args[-1] = str(staged_source) if staged_source is not None else files[0]
             return True
 
         prepare_input = _prepare_virtual_input
         input_args = [
-            "-fflags", "+genpts",
-            "-segment_time_metadata", "1",
-            "-f", "concat", "-safe", "0",
+            "-fflags", "+genpts", "-segment_time_metadata", "1", "-f", "concat", "-safe", "0",
+            *_hw_decode_input_args(enc_for_batch), "-i", str(descriptor_path),
         ]
-        if enc_for_batch == "nv":
-            input_args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-        elif enc_for_batch == "qsv":
-            input_args += ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-        elif enc_for_batch == "cpu_nvenc":
-            cpu_nvenc_threads = int(render_cfg.get("cpu_nvenc_decode_threads", 6))
-            if cpu_nvenc_threads > 0:
-                input_args += ["-threads", str(cpu_nvenc_threads)]
-        input_args += ["-i", str(descriptor_path)]
-        if any(r.get("has_audio") for r in rows if r.get("filepath") in files):
-            # Keep audio on the original continuous timeline. Repeated concat
-            # inpoints can drop AAC priming packets and shorten short motion
-            # islands even when video packet metadata is exact.
+        if has_file_audio:
             input_args += ["-i", files[0]]
     elif (
         not needs_dense_tail and bool(render_cfg.get("night_sparse_enabled", True))
-        and render_cfg.get("static_mode") != "continuous"
-        and len(files) == 1
+        and render_cfg.get("static_mode") != "continuous" and len(files) == 1
     ):
         night_min_dur = float(render_cfg.get("night_sparse_min_duration_s", 16.0))
         night_sparse_plan = build_night_sparse_plan(
-            batch_copy,
-            min_night_duration_s=night_min_dur,
-            dynamic_coalesce_gap_s=float(render_cfg.get("dynamic_coalesce_gap_s", 20.0)),
-            dynamic_window_max_s=float(render_cfg.get("dynamic_window_max_s", 600.0)),
+            batch_copy, min_night_duration_s=night_min_dur,
+            dynamic_coalesce_gap_s=float(coalesce_gap_s), dynamic_window_max_s=float(window_max_s),
         )
         if night_sparse_plan is not None:
-            has_file_audio = any(r.get("has_audio") for r in rows if r.get("filepath") in files)
-            cpu_nvenc_threads = int(render_cfg.get("cpu_nvenc_decode_threads", 6)) if enc_for_batch == "cpu_nvenc" else 0
             if night_sparse_plan.has_dense:
                 descriptor_path = TEMP_DIR / "runtime" / f"_edl_dense_batch{bi}_{date}_cam{cam_index}.ffconcat"
 
@@ -896,37 +701,36 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
                 video_src = str(staged_source) if staged_source is not None else files[0]
                 if night_sparse_plan.has_dense and descriptor_path is not None:
                     descriptor_path.parent.mkdir(parents=True, exist_ok=True)
-                    execution_plan = build_night_sparse_plan(
-                        batch_copy,
-                        min_night_duration_s=night_min_dur,
-                        source_override=video_src,
-                        dynamic_coalesce_gap_s=float(render_cfg.get("dynamic_coalesce_gap_s", 20.0)),
-                        dynamic_window_max_s=float(render_cfg.get("dynamic_window_max_s", 600.0)),
+                    edl_text = (
+                        build_night_sparse_plan(
+                            batch_copy, min_night_duration_s=night_min_dur, source_override=video_src,
+                            dynamic_coalesce_gap_s=float(coalesce_gap_s), dynamic_window_max_s=float(window_max_s),
+                        ).edl_text if staged_source is not None else night_sparse_plan.edl_text
                     )
-                    descriptor_path.write_text(execution_plan.edl_text or "", encoding="utf-8")
+                    descriptor_path.write_text(edl_text or "", encoding="utf-8")
                 input_args[:] = _build_night_sparse_input_args(
                     enc_for_batch, night_sparse_plan.has_dense, descriptor_path,
-                    video_src, has_file_audio, cpu_decode_threads=cpu_nvenc_threads,
+                    video_src, has_file_audio,
                 )
                 return True
 
             prepare_input = _prepare_night_sparse_input
             input_args = _build_night_sparse_input_args(
                 enc_for_batch, night_sparse_plan.has_dense, descriptor_path,
-                files[0], has_file_audio, cpu_decode_threads=cpu_nvenc_threads,
+                files[0], has_file_audio,
             )
 
     if not virtual_enabled and night_sparse_plan is None and render_cfg.get("local_staging_enabled", True) and len(files) == 1:
         is_all_dynamic_direct = bool(
-            batch_copy and all(s.state in (SegmentState.DYNAMIC, SegmentState.DYNAMIC_AUDIO, "DYNAMIC", "DYNAMIC_AUDIO") for s in batch_copy)
+            batch_copy and all(s.state in (SegmentState.DYNAMIC, SegmentState.DYNAMIC_AUDIO) for s in batch_copy)
         )
 
         def _prepare_direct_input():
             nonlocal staged_source
-            if is_all_dynamic_direct:
-                staged_source = get_staged_source(files[0], pin=True)
-            else:
-                staged_source = _stage_source_for_render(files[0], pin=True)
+            staged_source = (
+                get_staged_source(files[0], pin=True) if is_all_dynamic_direct
+                else _stage_source_for_render(files[0], pin=True)
+            )
             return True
 
         prepare_input = _prepare_direct_input
@@ -935,7 +739,6 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
         filter_timeline = list(night_sparse_plan.mapped_timeline)
         source_timeline = list(night_sparse_plan.source_timeline)
         sparse_inputs = {night_sparse_plan.sparse_input_index}
-        has_file_audio = any(r.get("has_audio") for r in rows if r.get("filepath") in files)
         audio_input_idx_override = (2 if night_sparse_plan.has_dense else 1) if has_file_audio else None
     else:
         filter_timeline = list(plan.mapped_timeline) if plan and plan.mapped_timeline else batch_copy
@@ -943,106 +746,69 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
         sparse_inputs = None
         audio_input_idx_override = None
 
-    audio_plans = []
-    fc = build_concat_filter(
-        filter_timeline,
-        config=cfg,
-        rows=rows,
-        output_fps=fps, output_width=width, output_height=height,
+    common_filter_kwargs = dict(
+        config=cfg, rows=rows, output_fps=fps, output_width=width, output_height=height,
         static_keyframe_interval=seg_cfg.get("static_keyframe_interval", 30.0),
         keyframe_display_duration=seg_cfg.get("keyframe_display_duration", 0.5),
         min_static_display_duration=seg_cfg.get("min_static_display_duration", 1.5),
         max_static_display_duration=seg_cfg.get("max_static_display_duration", 2.0),
-        gap_tolerance=seg_cfg.get("gap_tolerance", 0.5),
         scale_mode=scale_mode,
         speed_ramping=render_cfg.get("speed_ramping_enabled", seg_cfg.get("speed_ramping_enabled", True)),
         ramp_duration_s=render_cfg.get("ramp_duration_s", seg_cfg.get("ramp_duration_s", 1.0)),
         audio_fade_duration_s=render_cfg.get("audio_fade_duration_s", seg_cfg.get("audio_fade_duration_s", 0.15)),
         timecode_osd=render_cfg.get("timecode_osd_enabled", False),
         base_date=date,
+    )
+    fc = build_concat_filter(
+        filter_timeline,
+        **common_filter_kwargs,
         preselected_static=virtual_enabled,
-        concat_demuxer=virtual_enabled,
         simple_dynamic=(not virtual_enabled and len(batch_copy) == 1 and
                         batch_copy[0].state in ("DYNAMIC", "DYNAMIC_AUDIO")),
-        sparse_mixed=(not virtual_enabled and render_cfg.get("static_mode") != "continuous" and bool(render_cfg.get("mixed_sparse_enabled", True))),
-        static_sample_window_s=render_cfg.get("static_sample_window_s", 0.25),
-        audio_input_offset=1 if virtual_enabled and any(r.get("has_audio") for r in rows if r.get("filepath") in files) else 0,
+        audio_input_offset=1 if virtual_enabled and has_file_audio else 0,
         audio_input_index_override=audio_input_idx_override,
         sparse_inputs=sparse_inputs,
         source_timeline=source_timeline,
-        audio_groups_out=audio_plans if enc_for_batch in ("nv", "cpu_nvenc") and night_sparse_plan is None and int(audio_cfg.get("channels", 1)) == 1 else None,
     )
 
     batch_path = TEMP_DIR / f"_batch{bi}_{date}_cam{cam_index}.mp4"
-
-    # 识别批次内纯静态文件（没有任何动态段），在解复用阶段跳过所有非关键帧解码
     files_with_dynamic = {s.filepath for s in batch_copy if s.state in ACTIVE_STATES}
     pure_static_files = {f for f in files if f not in files_with_dynamic}
     expected_duration = sum(d for d, _ in compute_display_plans(
-        batch_copy,
-        **display_plan_options(cfg, segment_config=seg_cfg, output_config=out_cfg),
+        batch_copy, **display_plan_options(cfg, segment_config=seg_cfg, output_config=out_cfg),
     ))
-    # Match decoder skipping to the same long-static predicate used by the filter graph.
     interval = seg_cfg.get("static_keyframe_interval", 30.0)
     pure_static_files = {f for f in pure_static_files if all(
         s.end_in_file - s.start_in_file >= 2 * interval for s in batch_copy if s.filepath == f)}
     if virtual_enabled:
         pure_static_files = set()
-        logger.info(
-            "virtual concat batch %d: %d EDL ranges (%d static samples), one decoder context",
-            bi, plan.entries, plan.static_entries,
-        )
+        logger.info("virtual concat batch %d: %d EDL ranges (%d static samples), one decoder context",
+                    bi, plan.entries, plan.static_entries)
     elif night_sparse_plan is not None:
         pure_static_files = set()
-        logger.info(
-            "night-sparse batch %d (%s): %d sparse >=%.0fs spans (%.1fs/%.1fs), mode=%s",
-            bi, enc_for_batch, night_sparse_plan.sparse_segments,
-            float(render_cfg.get("night_sparse_min_duration_s", 16.0)),
-            night_sparse_plan.sparse_source_duration,
-            night_sparse_plan.total_source_duration,
-            "dual-edl" if night_sparse_plan.has_dense else "sparse-only",
-        )
+        logger.info("night-sparse batch %d (%s): %d sparse >=%.0fs spans (%.1fs/%.1fs), mode=%s",
+                    bi, enc_for_batch, night_sparse_plan.sparse_segments,
+                    float(render_cfg.get("night_sparse_min_duration_s", 16.0)),
+                    night_sparse_plan.sparse_source_duration, night_sparse_plan.total_source_duration,
+                    "dual-edl" if night_sparse_plan.has_dense else "sparse-only")
     if render_cfg.get("static_mode") == "continuous":
         pure_static_files = set()
     fingerprint_salt = (
         plan.text if plan
         else (night_sparse_plan.edl_text or "night-sparse-only-v1" if night_sparse_plan is not None else "")
     )
-
     analysis_rows = [r for r in rows if r.get("filepath") in files and r.get("processing_fingerprint")]
 
     def run_fallback(probe_only, observer):
-        fallback_scale = "cuda_passthrough" if enc_for_batch == "nv" else ("qsv" if enc_for_batch == "qsv" else "cpu")
-        fallback_fc = build_concat_filter(
-            batch_copy,
-            config=cfg,
-            rows=rows,
-            output_fps=fps, output_width=width, output_height=height,
-            static_keyframe_interval=seg_cfg.get("static_keyframe_interval", 30.0),
-            keyframe_display_duration=seg_cfg.get("keyframe_display_duration", 0.5),
-            min_static_display_duration=seg_cfg.get("min_static_display_duration", 1.5),
-            max_static_display_duration=seg_cfg.get("max_static_display_duration", 2.0),
-            gap_tolerance=seg_cfg.get("gap_tolerance", 0.5),
-            scale_mode=fallback_scale,
-            speed_ramping=render_cfg.get("speed_ramping_enabled", True),
-            ramp_duration_s=render_cfg.get("ramp_duration_s", 1.0),
-            audio_fade_duration_s=render_cfg.get("audio_fade_duration_s", 0.15),
-            timecode_osd=render_cfg.get("timecode_osd_enabled", False),
-            base_date=date,
-            sparse_mixed=bool(render_cfg.get("mixed_sparse_enabled", True)),
-            static_sample_window_s=render_cfg.get("static_sample_window_s", 10.0),
-        )
+        fallback_fc = build_concat_filter(batch_copy, **common_filter_kwargs)
         return _run_batch_render(
             files, fallback_fc, batch_path, enc_for_batch, fps, out_cfg, audio_cfg,
             date, cam_index, config=cfg, batch_idx=bi, pure_static_files=set(),
-            expected_duration=expected_duration,
-            fingerprint_salt="virtual-fallback-v1",
+            expected_duration=expected_duration, fingerprint_salt="virtual-fallback-v1",
             inspect_only=probe_only, cache_observer=observer, analysis_rows=analysis_rows,
         )
 
     def compatible_cached_batch():
-        # A resumed heterogeneous batch may be claimed by a different worker.
-        # Compare complete alternate graph fingerprints while holding the output lock.
         if virtual_enabled or night_sparse_plan is not None:
             probes = []
             run_fallback(True, probes.append)
@@ -1071,8 +837,7 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
             expected_duration=expected_duration, input_args=input_args,
             fingerprint_salt=fingerprint_salt, prepare_input=prepare_input,
             inspect_only=inspect_only, cache_observer=cache_observer,
-            audio_plan=audio_plans[0] if audio_plans else None, alternate_cache=compatible_cached_batch,
-            analysis_rows=analysis_rows,
+            alternate_cache=compatible_cached_batch, analysis_rows=analysis_rows,
         )
         if inspect_only and inspect_fallback and (virtual_enabled or night_sparse_plan is not None):
             run_fallback(True, cache_observer)
@@ -1082,8 +847,7 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
         raise_if_storage_unavailable(files[0])
         primary_path = "virtual concat" if virtual_enabled else "night-sparse"
         logger.warning(
-            "%s batch %d failed validation; retrying continuous path",
-            primary_path, bi,
+            "%s batch %d failed validation; retrying continuous path", primary_path, bi,
             extra={"event": "batch_fallback", "reason": "RENDER_PATH_FALLBACK", "batch": bi, "date": date, "cam": cam_index,
                    "disposition": "continuous_render"},
         )
@@ -1102,64 +866,16 @@ def build_batch_render(batch_segs, bi, enc_for_batch, fps, width, height, seg_cf
     finally:
         if descriptor_path is not None and not inspect_only and not retain_inputs:
             descriptor_path.unlink(missing_ok=True)
-        if not inspect_only and not retain_inputs:
-            if staged_source is not None:
-                release_staged_source(staged_source, unlink_if_unpinned=True)
+        if not inspect_only and not retain_inputs and staged_source is not None:
+            release_staged_source(staged_source, unlink_if_unpinned=True)
 
 
-def _prepare_grouped_audio(input_file, plan, pcm_path, script_path):
-    """Stream bounded PCM through existing managed FFmpeg and disk admission."""
-    from src.stages.timeline import GROUPED_AUDIO_MAX_BYTES
-
-    expected_bytes = plan.samples * 4
-    if expected_bytes > GROUPED_AUDIO_MAX_BYTES:
-        return False
-    # The cap is per live NV worker. Low space preserves the original graph.
-    if shutil.disk_usage(pcm_path.parent).free < expected_bytes + GROUPED_AUDIO_MAX_BYTES:
-        logger.info("Grouped audio skipped: insufficient temporary disk headroom")
-        return False
-    # Plan is built only when audio stream is present; no blocking network probe
-    deadline = time.monotonic() + 900
-    with pcm_path.open("wb") as joined:
-        for group_index, (graph, samples) in enumerate(plan.groups):
-            if FFmpegProcessRegistry.is_interrupted():
-                raise RenderInterrupted("Grouped audio cancelled before next group")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError("Grouped audio preparation exceeded total execution budget")
-            script_path.write_text(graph, encoding="utf-8")
-            written = 0
-            def consume(block):
-                nonlocal written
-                if written + len(block) > samples * 4:
-                    raise RuntimeError("Grouped audio exceeded planned sample count")
-                joined.write(block)
-                written += len(block)
-            result = run_ffmpeg([
-                "-fflags", "+genpts", "-vn", "-i", str(input_file), "-/filter_complex", str(script_path),
-                "-map", "[chunk]", "-c:a", "pcm_f32le", "-ar", str(plan.sample_rate),
-                "-ac", "1", "-f", "f32le", "-",
-            ], timeout=min(300, remaining), io_timeout=30, stdout_consumer=consume)
-            if FFmpegProcessRegistry.is_interrupted():
-                raise RenderInterrupted("Grouped audio cancelled during preparation")
-            if result.returncode != 0 or result.timed_out or written != samples * 4:
-                raise RuntimeError(
-                    f"Grouped audio {group_index} failed: code={result.returncode}, "
-                    f"timeout={result.timed_out}, bytes={written}/{samples*4}; {result.stderr_text[-2000:]}")
-    if pcm_path.stat().st_size != expected_bytes:
-        raise RuntimeError("Grouped audio final PCM length differs from display plan")
-    return True
-
-
-def _run_batch_render(input_files, filter_complex, output_path, encoder, fps, out_cfg, audio_cfg, date, cam_index, batch_idx=0, pure_static_files=None, expected_duration=None, input_args=None, fingerprint_salt="", prepare_input=None, config=None, inspect_only=False, cache_observer=None, audio_plan=None, alternate_cache=None, analysis_rows=()) -> str | None:
-    """Own the whole batch, including audio preparation and atomic publication."""
+def _run_batch_render(input_files, filter_complex, output_path, encoder, fps, out_cfg, audio_cfg, date, cam_index, batch_idx=0, pure_static_files=None, expected_duration=None, input_args=None, fingerprint_salt="", prepare_input=None, config=None, inspect_only=False, cache_observer=None, alternate_cache=None, analysis_rows=()) -> str | None:
+    """Own the whole batch, including atomic publication."""
     from src.core.process_lock import exclusive_file_lock
 
     output = Path(output_path)
-    pcm = output.with_name(output.stem + ".audio.f32")
-    script = output.with_name(output.stem + ".audio.filter.txt")
     identity = hashlib.sha256(os.path.normcase(str(output.resolve())).encode()).hexdigest()
-    retain = False
     with ExitStack() as stack:
         if not inspect_only:
             try:
@@ -1178,34 +894,23 @@ def _run_batch_render(input_files, filter_complex, output_path, encoder, fps, ou
             except RuntimeError as error:
                 raise RenderTerminationUnconfirmed(str(error)) from error
         try:
-            if not inspect_only and (pcm.exists() or script.exists()):
-                # A prior unknown audio reader may still own these exact paths.
-                FFmpegProcessRegistry.reap_cleanups()
-                tmp_key = str(output.with_name(f"{output.stem}.tmp.mp4"))
-                if FFmpegProcessRegistry.is_owned(tmp_key):
-                    raise RenderTerminationUnconfirmed(f"Batch output already owned or cleanup pending: {tmp_key}")
             return _run_batch_render_owned(
                 input_files, filter_complex, output, encoder, fps, out_cfg, audio_cfg,
                 date, cam_index, batch_idx=batch_idx, pure_static_files=pure_static_files,
                 expected_duration=expected_duration, input_args=input_args,
                 fingerprint_salt=fingerprint_salt, prepare_input=prepare_input, config=config,
-                inspect_only=inspect_only, cache_observer=cache_observer, audio_plan=audio_plan,
+                inspect_only=inspect_only, cache_observer=cache_observer,
                 alternate_cache=alternate_cache, source_stack=stack, analysis_rows=analysis_rows)
         except MediaTerminationUnconfirmed as error:
-            retain = True
             if not inspect_only:
                 with _batch_lock_guard:
                     _retained_batch_locks[identity] = stack.pop_all()
             if isinstance(error, RenderTerminationUnconfirmed):
                 raise
-            raise RenderTerminationUnconfirmed(f"Batch audio preparation cleanup unconfirmed: {output}") from error
-        finally:
-            if not inspect_only and not retain:
-                pcm.unlink(missing_ok=True)
-                script.unlink(missing_ok=True)
+            raise RenderTerminationUnconfirmed(f"Batch cleanup unconfirmed: {output}") from error
 
 
-def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, fps, out_cfg, audio_cfg, date, cam_index, batch_idx=0, pure_static_files=None, expected_duration=None, input_args=None, fingerprint_salt="", prepare_input=None, config=None, inspect_only=False, cache_observer=None, audio_plan=None, alternate_cache=None, source_stack=None, analysis_rows=()) -> str | None:
+def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, fps, out_cfg, audio_cfg, date, cam_index, batch_idx=0, pure_static_files=None, expected_duration=None, input_args=None, fingerprint_salt="", prepare_input=None, config=None, inspect_only=False, cache_observer=None, alternate_cache=None, source_stack=None, analysis_rows=()) -> str | None:
     output_path = Path(output_path)
     tmp_output_path = output_path.with_name(f"{output_path.stem}.tmp.mp4")
     key = str(tmp_output_path)
@@ -1216,16 +921,10 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
         logger.info("batch-render cam%d batch%d cancelled before launch", cam_index, batch_idx)
         return None
 
-    from src.core.config import load_config
-    cfg = config
-    if cfg is None:
-        try:
-            cfg = load_config()
-        except Exception:
-            cfg = {}
+    cfg = _safe_load_config(config)
     render_cfg = cfg.get("render", {})
     from src.hardware.render_cache import render_fingerprint, reusable, valid_video, save_manifest
-    graph_identity = filter_complex + fingerprint_salt + ("|grouped-audio-v1" if audio_plan else "")
+    graph_identity = filter_complex + fingerprint_salt
 
     def current_fingerprint():
         from src.core.identity import verify_analysis_inputs
@@ -1271,48 +970,16 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
                 source_stack.callback(release_staged_source, staged)
             read_paths[source] = str(staged or source)
 
-    audio_prepare_s = 0.0
-    audio_prepare_fallback = False
-    grouped_audio = False
-    pcm_path = output_path.with_name(output_path.stem + ".audio.f32")
-    if audio_plan is not None and encoder in ("nv", "cpu_nvenc") and input_args is None and len(input_files) == 1 and int(audio_cfg.get("channels", 1)) == 1:
-        started = time.monotonic()
-        try:
-            grouped_audio = _prepare_grouped_audio(
-                read_paths[input_files[0]], audio_plan, pcm_path,
-                output_path.with_name(output_path.stem + ".audio.filter.txt"))
-        except (MediaTerminationUnconfirmed, RenderInterrupted):
-            raise
-        except Exception:
-            logger.exception("batch-render cam%d batch%d grouped audio preparation failed; using original graph after confirmed cleanup", cam_index, batch_idx)
-            pcm_path.unlink(missing_ok=True)
-            output_path.with_name(output_path.stem + ".audio.filter.txt").unlink(missing_ok=True)
-            audio_prepare_fallback = True
-        audio_prepare_s = time.monotonic() - started
-        if grouped_audio:
-            filter_complex = audio_plan.video_filter + ";" + audio_plan.final_filter
-
     hwaccel_args = []
     if input_args is not None:
         hwaccel_args = list(input_args)
     else:
+        dec_args = _hw_decode_input_args(encoder)
         for fp in input_files:
             hwaccel_args += ["-fflags", "+genpts"]
-        # 对纯静态长文件跳过所有非关键帧解码，-discard nokey 让 QSV/CPU 同步丢弃 P/B 包
             if pure_static_files and str(fp) in pure_static_files:
                 hwaccel_args += ["-discard", "nokey", "-skip_frame", "nokey"]
-            if encoder == "nv":
-                hwaccel_args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-            elif encoder == "qsv":
-                hwaccel_args += ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-            elif encoder == "cpu_nvenc":
-                cpu_nvenc_threads = int(render_cfg.get("cpu_nvenc_decode_threads", 6))
-                if cpu_nvenc_threads > 0:
-                    hwaccel_args += ["-threads", str(cpu_nvenc_threads)]
-            hwaccel_args += ["-i", read_paths[fp]]
-
-    if grouped_audio:
-        hwaccel_args += ["-f", "f32le", "-ar", str(audio_plan.sample_rate), "-ac", "1", "-i", str(pcm_path)]
+            hwaccel_args += [*dec_args, "-i", read_paths[fp]]
 
     enc_args = _build_enc_args(encoder, out_cfg)
     audio_codec = audio_cfg.get("codec", "aac")
@@ -1361,10 +1028,10 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
                     self.disk = None
                     d.release(weight=self.inputs)
 
-        io_sem = _CpuVideoLease(1 if input_args is not None else len(input_files) + int(grouped_audio))
+        io_sem = _CpuVideoLease(1 if input_args is not None else len(input_files))
     else:
         from src.hardware.scheduler import get_nvenc_semaphore
-        io_sem = VideoLease(get_nvenc_semaphore(), 1 if input_args is not None else len(input_files) + int(grouped_audio))
+        io_sem = VideoLease(get_nvenc_semaphore(), 1 if input_args is not None else len(input_files))
     err_log = runtime_dir / f"_stderr_batch{batch_idx}_{date}_cam{cam_index}.log"
 
     # AGENTS.md 铁律：acquire 必须带 timeout 并重试，禁止无限阻塞
@@ -1560,10 +1227,7 @@ def _run_batch_render_owned(input_files, filter_complex, output_path, encoder, f
                 file=output_path.name,
                 gpu=encoder,
                 duration=round(elapsed, 3),
-                extra={**enc_stats, "size_mb": size_mb, "sem_wait": lease_wait,
-                       "audio_prepare_s": round(audio_prepare_s, 3),
-                       "audio_prepare_fallback": audio_prepare_fallback,
-                       "audio_groups": len(audio_plan.groups) if grouped_audio else 0},
+                extra={**enc_stats, "size_mb": size_mb, "sem_wait": lease_wait},
                 start_time=round(t0, 3),
                 end_time=round(time.monotonic(), 3),
             )
@@ -1642,49 +1306,6 @@ def _preserve_concat_failure(output, temporary, concat_list, report, stderr):
         logger.exception("could not retain concat failure diagnostics for %s", output)
 
 
-_concat_audio_probe_lock = threading.Lock()
-_aac_mf_available: bool | None = None
-
-
-def _probe_aac_mf() -> bool:
-    """Return True if Windows MediaFoundation aac_mf encoder works on this host."""
-    global _aac_mf_available
-    if os.name != "nt":
-        return False
-    with _concat_audio_probe_lock:
-        if _aac_mf_available is not None:
-            return _aac_mf_available
-        ok = False
-        try:
-            proc = subprocess.run(
-                [
-                    "ffmpeg", "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.05",
-                    "-c:a", "aac_mf", "-f", "null", "-",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-            )
-            ok = proc.returncode == 0
-        except Exception:
-            ok = False
-        _aac_mf_available = ok
-        return ok
-
-
-def _resolve_concat_audio_codec(audio_cfg: dict | None = None) -> str:
-    """Resolve the final_concat audio codec from output.audio config."""
-    audio = audio_cfg or {}
-    fallback = str(audio.get("codec", "aac"))
-    configured = str(audio.get("concat_codec", "")).strip()
-    if configured == "auto":
-        return "aac_mf" if _probe_aac_mf() else fallback
-    if configured:
-        return configured
-    return fallback
-
-
 def _probe_batch_duration(p: Path) -> float | None:
     """Resolve authoritative video-clock duration for a rendered batch MP4."""
     try:
@@ -1717,308 +1338,6 @@ def _probe_batch_duration(p: Path) -> float | None:
     return get_duration(str(p))
 
 
-class StreamingAudioConcatEncoder:
-    """Chronologically pre-encode completed batches into one continuous AAC track during render.
-
-    Overlaps single-threaded AAC re-encoding with upstream analysis/render so final_concat can
-    purely stream-copy (-c:v copy -c:a copy +faststart). Any mismatch or failure cleans up and
-    returns None so concat_output_files transparently falls back to full re-encode.
-    """
-
-    def __init__(
-        self,
-        output_path: Path,
-        audio_cfg: dict | None = None,
-        *,
-        sample_rate: int = 48000,
-    ):
-        self.output_path = Path(output_path)
-        self.audio_cfg = dict(audio_cfg or {})
-        self.sample_rate = int(sample_rate)
-        self.channels = max(1, int(self.audio_cfg.get("channels", 1)))
-        self.codec = _resolve_concat_audio_codec(self.audio_cfg)
-        self.bitrate = str(self.audio_cfg.get("bitrate", "96k"))
-        self._cond = threading.Condition()
-        self._ready: dict[int, Path] = {}
-        self._skipped: set[int] = set()
-        self._next_idx = 0
-        self._closed = False
-        self._aborted = False
-        self._failed_reason: str | None = None
-        self._encoded_items: list[tuple[int, Path, float]] = []
-        self._total_dur = 0.0
-        self._samples_written = 0
-        self._enc_proc: subprocess.Popen | None = None
-        self._enc_key: str | None = None
-        self._stderr_chunks: list[bytes] = []
-        self._stderr_thread: threading.Thread | None = None
-        self._worker_thread: threading.Thread | None = None
-        self._cancel_event = threading.Event()
-        self._cleanup_error: BaseException | None = None
-
-    def start(self) -> None:
-        self._worker_thread = threading.Thread(target=self._run, daemon=True)
-        self._worker_thread.start()
-
-    def submit(self, batch_idx: int, batch_path: Path) -> None:
-        with self._cond:
-            if self._aborted or self._closed:
-                return
-            self._ready[int(batch_idx)] = Path(batch_path)
-            self._cond.notify_all()
-
-    def blocked_batch(self) -> int | None:
-        """Identify the missing chronological batch after at least four later acceptances."""
-        with self._cond:
-            if self._closed or self._aborted or self._failed_reason or len(self._ready) < 4:
-                return None
-            if self._next_idx in self._ready or self._next_idx in self._skipped:
-                return None
-            return self._next_idx
-
-    def mark_skipped(self, batch_idx: int) -> None:
-        with self._cond:
-            if self._aborted or self._closed:
-                return
-            self._skipped.add(int(batch_idx))
-            self._cond.notify_all()
-
-    def _start_encoder(self) -> None:
-        if self._enc_proc is not None:
-            return
-        self.output_path.parent.mkdir(parents=True, exist_ok=True)
-        self.output_path.unlink(missing_ok=True)
-        self._enc_key = f"concat_audio_preenc:{self.output_path.name}:{time.monotonic()}"
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "f32le", "-ar", str(self.sample_rate), "-ac", str(self.channels),
-            "-i", "pipe:0",
-            "-c:a", self.codec, "-b:a", self.bitrate,
-            "-vn", "-f", "mp4", str(self.output_path),
-        ]
-        try:
-            proc = FFmpegProcessRegistry.start(
-                self._enc_key,
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        except MediaStartTerminationUnconfirmed as err:
-            self._enc_proc = err.process
-            self._enc_key = err.process_key
-            raise
-        self._enc_proc = proc
-
-        def _drain_stderr():
-            assert proc.stderr is not None
-            while True:
-                try:
-                    chunk = proc.stderr.read(4096)
-                except (OSError, ValueError):
-                    break
-                if not chunk:
-                    break
-                if len(self._stderr_chunks) < 64:
-                    self._stderr_chunks.append(chunk)
-
-        self._stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        self._stderr_thread.start()
-
-    def _close_encoder(self, *, graceful: bool) -> bool:
-        proc = self._enc_proc
-        key = self._enc_key
-        stderr_thread = self._stderr_thread
-        self._enc_proc = None
-        self._enc_key = None
-        self._stderr_thread = None
-        if proc is None or key is None:
-            return False
-        ok = False
-        try:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            if graceful and not self._aborted and not FFmpegProcessRegistry.is_interrupted():
-                try:
-                    FFmpegProcessRegistry.wait_for_exit(proc, timeout=30.0)
-                    ok = proc.returncode == 0
-                except subprocess.TimeoutExpired:
-                    FFmpegProcessRegistry.terminate(key)
-                    FFmpegProcessRegistry.wait_for_exit(proc, timeout=5.0)
-                    ok = False
-            else:
-                FFmpegProcessRegistry.terminate(key)
-                FFmpegProcessRegistry.wait_for_exit(proc, timeout=5.0)
-            if stderr_thread is not None:
-                stderr_thread.join(timeout=5.0)
-                if stderr_thread.is_alive():
-                    raise RuntimeError("Streaming audio pre-encoder stderr reader termination unconfirmed")
-            if proc.stderr is not None:
-                try:
-                    proc.stderr.close()
-                except OSError:
-                    pass
-            FFmpegProcessRegistry.deregister(key, proc)
-        except BaseException as err:
-            readers = (stderr_thread,) if stderr_thread is not None else ()
-            FFmpegProcessRegistry.defer_cleanup(key, proc, None, readers)
-            self._cleanup_error = MediaTerminationUnconfirmed(
-                f"Streaming audio pre-encoder cleanup unconfirmed: {key}"
-            )
-            self._cleanup_error.__cause__ = err
-            return False
-        return ok
-
-    def _feed_batch(self, batch_idx: int, batch_path: Path) -> None:
-        dur = _probe_batch_duration(batch_path)
-        if dur is None or dur <= 0:
-            raise RuntimeError(f"Invalid batch duration for {batch_path.name}")
-        self._start_encoder()
-        assert self._enc_proc is not None and self._enc_proc.stdin is not None
-        self._total_dur += dur
-        target_total_samples = round(self._total_dur * self.sample_rate)
-        want_samples = max(0, target_total_samples - self._samples_written)
-        bytes_per_sample = self.channels * 4
-        want_bytes = want_samples * bytes_per_sample
-        written = 0
-
-        def _consume(data: bytes) -> None:
-            nonlocal written
-            if not data or written >= want_bytes or self._cancel_event.is_set():
-                return
-            remaining = want_bytes - written
-            chunk = data if len(data) <= remaining else data[:remaining]
-            self._enc_proc.stdin.write(chunk)
-            written += len(chunk)
-
-        if want_samples > 0:
-            res = run_ffmpeg(
-                [
-                    "-vn", "-i", str(batch_path),
-                    "-ac", str(self.channels), "-ar", str(self.sample_rate),
-                    "-af", (
-                        f"aresample={self.sample_rate}:async=1:min_hard_comp=0:first_pts=0,"
-                        f"apad,atrim=end_sample={want_samples}"
-                    ),
-                    "-f", "f32le", "-",
-                ],
-                timeout=max(60.0, min(dur * 0.5 + 30.0, 600.0)),
-                stdout_consumer=_consume,
-                cancel_event=self._cancel_event,
-            )
-            if self._cancel_event.is_set():
-                raise RuntimeError("Streaming audio pre-encode cancelled")
-            if res.returncode != 0 or res.timed_out:
-                raise RuntimeError(f"Batch audio decode failed ({res.returncode}): {res.stderr_text[-200:]}")
-            if written < want_bytes:
-                pad = want_bytes - written
-                zero_chunk = b"\x00" * min(pad, 65536)
-                while pad > 0:
-                    n = min(pad, len(zero_chunk))
-                    self._enc_proc.stdin.write(zero_chunk[:n])
-                    pad -= n
-        self._samples_written += want_samples
-        self._encoded_items.append((batch_idx, batch_path, dur))
-
-    def _run(self) -> None:
-        try:
-            while True:
-                item: tuple[int, Path] | None = None
-                with self._cond:
-                    while True:
-                        if self._aborted or FFmpegProcessRegistry.is_interrupted():
-                            return
-                        while self._next_idx in self._skipped and self._next_idx not in self._ready:
-                            self._next_idx += 1
-                        if self._next_idx in self._ready:
-                            idx = self._next_idx
-                            path = self._ready.pop(idx)
-                            self._next_idx += 1
-                            item = (idx, path)
-                            break
-                        if self._closed:
-                            return
-                        self._cond.wait(timeout=0.5)
-                if item is not None:
-                    self._feed_batch(item[0], item[1])
-        except BaseException as exc:
-            if isinstance(exc, MediaTerminationUnconfirmed):
-                self._cleanup_error = exc
-            self._failed_reason = f"{type(exc).__name__}: {exc}"
-            logger.warning("Streaming audio pre-encoder degraded to fallback concat: %s", self._failed_reason)
-        finally:
-            graceful = (self._failed_reason is None and not self._aborted and self._closed)
-            ok = self._close_encoder(graceful=graceful)
-            if not ok and self._failed_reason is None and not self._aborted:
-                err_txt = b"".join(self._stderr_chunks).decode("utf-8", errors="ignore")[-200:]
-                self._failed_reason = f"encoder exited abnormally: {err_txt}"
-
-    def abort(self) -> None:
-        with self._cond:
-            self._aborted = True
-            self._closed = True
-            self._cond.notify_all()
-        self._cancel_event.set()
-        if self._enc_key is not None:
-            FFmpegProcessRegistry.terminate(self._enc_key)
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=15.0)
-            if self._worker_thread.is_alive():
-                FFmpegProcessRegistry.defer_worker(self._worker_thread)
-                raise MediaTerminationUnconfirmed("Streaming audio pre-encoder worker termination unconfirmed")
-        if self._cleanup_error is not None:
-            raise self._cleanup_error
-        self.output_path.unlink(missing_ok=True)
-
-    def finish(
-        self,
-        expected_batches: list[tuple[int, Path]],
-        timeout: float = 180.0,
-    ) -> tuple[Path, list[float]] | None:
-        if len(expected_batches) < 2:
-            self.abort()
-            return None
-        ordered = [(int(bi), Path(p)) for bi, p in expected_batches]
-        expected_indices = {bi for bi, _ in ordered}
-        max_idx = max(expected_indices)
-        with self._cond:
-            if self._aborted or self._failed_reason is not None:
-                pass
-            else:
-                encoded_ids = {bi for bi, _, _ in self._encoded_items}
-                for bi, p in ordered:
-                    if bi not in encoded_ids and bi not in self._ready:
-                        self._ready[bi] = p
-                for idx in range(self._next_idx, max_idx + 1):
-                    if idx not in expected_indices and idx not in self._ready:
-                        self._skipped.add(idx)
-            self._closed = True
-            self._cond.notify_all()
-        if self._worker_thread is not None:
-            self._worker_thread.join(timeout=timeout)
-            if self._worker_thread.is_alive():
-                logger.warning("Streaming audio pre-encoder timed out after %.1fs; falling back to full concat", timeout)
-                self.abort()
-                return None
-        if self._cleanup_error is not None:
-            raise self._cleanup_error
-        if self._aborted or self._failed_reason is not None:
-            self.output_path.unlink(missing_ok=True)
-            return None
-        encoded_pairs = [(bi, p) for bi, p, _ in self._encoded_items]
-        if encoded_pairs != ordered or not self.output_path.is_file() or self.output_path.stat().st_size <= 0:
-            logger.warning(
-                "Streaming audio pre-encoder sequence mismatch (%d vs %d); falling back to full concat",
-                len(encoded_pairs), len(ordered),
-            )
-            self.output_path.unlink(missing_ok=True)
-            return None
-        return self.output_path, [d for _, _, d in self._encoded_items]
-
-
 def concat_output_files(
     files: list[Path],
     output: Path,
@@ -2027,7 +1346,6 @@ def concat_output_files(
     durations: list[float] | None = None,
     timings: dict | None = None,
     audio_cfg: dict | None = None,
-    preencoded_audio: Path | None = None,
     output_fps: float | None = None,
 ) -> bool:
     from src.hardware.render_cache import valid_video
@@ -2043,8 +1361,6 @@ def concat_output_files(
     stderr = ""
     retain_inputs = False
     started = time.monotonic()
-    def _concat_path(path):
-        return str(Path(path).resolve()).replace(chr(92), "/").replace("'", r"'\''")
     try:
         report["failure_stage"] = "probe"
         probe_started = time.monotonic()
@@ -2062,64 +1378,25 @@ def concat_output_files(
         from itertools import accumulate
         checkpoints = list(accumulate(durations))[:-1]
 
-        def _build_full_concat_cmd() -> list[str]:
-            if audio_cfg is not None:
-                audio = audio_cfg
-            else:
-                from src.core.config import load_config
-                audio = load_config().get("output", {}).get("audio", {})
-            concat_codec = _resolve_concat_audio_codec(audio)
-            c = [
+        if len(files) == 1 and faststart:
+            cmd = ["-copyts", "-i", str(files[0]), "-map", "0", "-c", "copy", "-movflags", "+faststart", str(temporary)]
+        else:
+            concat_list.write_text("\n".join(
+                f"file '{_ffconcat_path(f)}'\nduration {duration:.9f}"
+                for f, duration in zip(files, durations)
+            ) + "\n", encoding="utf-8")
+            audio = audio_cfg if audio_cfg is not None else _safe_load_config(None).get("output", {}).get("audio", {})
+            cmd = [
                 "-f", "concat", "-safe", "0", "-i", str(concat_list),
-                "-c:v", "copy", "-c:a", concat_codec,
+                "-c:v", "copy", "-c:a", str(audio.get("codec", "aac")),
                 "-b:a", audio.get("bitrate", "96k"),
                 "-af", "aresample=48000:async=1:min_hard_comp=0:first_pts=0,"
                 f"atrim=duration={sum(durations):.9f}",
             ]
             if faststart:
-                c.extend(["-movflags", "+faststart"])
-            c.append(str(temporary))
-            return c
-
-        use_preencoded = (
-            len(files) > 1
-            and preencoded_audio is not None
-            and Path(preencoded_audio).is_file()
-            and Path(preencoded_audio).stat().st_size > 0
-        )
-        if len(files) == 1 and faststart:
-            # No seams to repair. Preserve the batch's packet clocks and encoded audio.
-            cmd = ["-copyts", "-i", str(files[0]), "-map", "0", "-c", "copy"]
-            if faststart:
-                cmd.extend(["-movflags", "+faststart"])
+                reserve = (65536 + 32 * round(sum(durations) * (output_fps + 48000 / 1024)) if output_fps else 0)
+                cmd.extend(["-moov_size", str(reserve)] if 0 < reserve < 2**31 else ["-movflags", "+faststart"])
             cmd.append(str(temporary))
-        else:
-            concat_list.write_text("\n".join(
-                f"file '{_concat_path(f)}'\nduration {duration:.9f}"
-                for f, duration in zip(files, durations)
-            ) + "\n", encoding="utf-8")
-            if use_preencoded:
-                cmd = [
-                    "-f", "concat", "-safe", "0", "-i", str(concat_list),
-                    "-i", str(preencoded_audio),
-                    "-map", "0:v:0", "-map", "1:a:0",
-                    "-c:v", "copy", "-c:a", "copy",
-                ]
-                if faststart:
-                    # The continuous AAC track is produced at 48 kHz (1024 samples per packet).
-                    # Reserve its index alongside the video's to avoid relocating the whole mdat.
-                    reserve = (65536 + 32 * round(sum(durations) * (output_fps + 48000 / 1024))
-                               if output_fps else 0)
-                    if 0 < reserve < 2**31:
-                        cmd.extend(["-moov_size", str(reserve)])
-                    else:
-                        cmd.extend(["-movflags", "+faststart"])
-                cmd.append(str(temporary))
-            else:
-                cmd = _build_full_concat_cmd()
-
-        report["preencoded_audio_used"] = bool(use_preencoded)
-        report["preencoded_audio_fallback"] = False
 
         def _execute_and_validate(run_cmd: list[str]) -> tuple[bool, str, dict]:
             report["failure_stage"] = "ffmpeg"
@@ -2156,15 +1433,6 @@ def concat_output_files(
             pos = cmd.index("-moov_size")
             cmd[pos:pos + 2] = ["-movflags", "+faststart"]
             ok_attempt, stderr, _ = _execute_and_validate(cmd)
-        if not ok_attempt and use_preencoded:
-            logger.warning(
-                "Pre-encoded audio concat failed at %s; retrying full audio re-encode concat",
-                report.get("failure_stage"),
-            )
-            temporary.unlink(missing_ok=True)
-            report["preencoded_audio_used"] = False
-            report["preencoded_audio_fallback"] = True
-            ok_attempt, stderr, _ = _execute_and_validate(_build_full_concat_cmd())
         if not ok_attempt:
             return False
         report["failure_stage"] = "promote"

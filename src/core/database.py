@@ -1,10 +1,8 @@
-import math
 import json
 import re
 import sqlite3
 import threading
 import logging
-from dataclasses import asdict, is_dataclass
 from pathlib import Path, PureWindowsPath
 
 import time
@@ -13,6 +11,7 @@ from src.core.config import DB_PATH
 from src.core.identity import camera_key, parse_filename, ts_to_unix
 
 logger = logging.getLogger("homevlog")
+_ACTIVE_STATES_SQL = "('DYNAMIC', 'DYNAMIC_AUDIO', 'PRESENCE', 'NIGHT_STATIONARY', 'MICRO_MOTION')"
 
 
 def is_skipped_source(row: dict) -> bool:
@@ -138,13 +137,7 @@ class VlogDatabase:
             try:
                 self._conn.execute("PRAGMA busy_timeout = 10000;")
                 self._conn.execute("PRAGMA query_only = ON;")
-                task_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(file_tasks)")}
-                segment_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(segments)")}
-                if "analysis_segments" in task_columns or "filepath" in segment_columns:
-                    raise RuntimeError(
-                        f"Legacy HomeVlog database at {self.db_path}. "
-                        "Back up and move the existing database, then restart to initialize a new database."
-                    )
+                self._reject_legacy_schema()
             except Exception:
                 self._conn.close()
                 raise
@@ -155,19 +148,28 @@ class VlogDatabase:
         self._conn.row_factory = sqlite3.Row
         try:
             self._conn.execute("PRAGMA busy_timeout = 10000;")
-            task_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(file_tasks)")}
-            segment_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(segments)")}
-            if "analysis_segments" in task_columns or "filepath" in segment_columns:
-                raise RuntimeError(
-                    f"Legacy HomeVlog database at {self.db_path}. "
-                    "Back up and move the existing database, then restart to initialize a new database."
-                )
+            self._reject_legacy_schema()
             self._conn.execute("PRAGMA foreign_keys = ON;")
             self._conn.executescript(SCHEMA_SQL)
             self._migrate_schema()
         except Exception:
             self._conn.close()
             raise
+
+    def _reject_legacy_schema(self) -> None:
+        task_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(file_tasks)")}
+        segment_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(segments)")}
+        if "analysis_segments" in task_columns or "filepath" in segment_columns:
+            raise RuntimeError(
+                f"Legacy HomeVlog database at {self.db_path}. "
+                "Back up and move the existing database, then restart to initialize a new database."
+            )
+
+    def __enter__(self) -> "VlogDatabase":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
     def _migrate_schema(self) -> None:
         """Apply idempotent, versioned SQLite schema migrations atomically via PRAGMA user_version."""
@@ -380,27 +382,14 @@ class VlogDatabase:
         file_end_time: str,
         file_duration: float = 0.0,
     ) -> bool:
-        with self._lock:
-            try:
-                if self.conn.execute("SELECT 1 FROM file_tasks WHERE filepath=?", (str(filepath),)).fetchone():
-                    return False
-                identity = camera_key(filepath, cam_index)
-                # Serialize identity allocation across independent SQLite connections.
-                if not self.conn.in_transaction:
-                    self.conn.execute("BEGIN IMMEDIATE")
-                cam_index = self._camera_index(identity, cam_index)
-                cursor = self.conn.execute(
-                    """INSERT INTO file_tasks
-                       (filepath, cam_index, date, file_start_time, file_end_time, file_duration, camera_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(filepath) DO NOTHING""",
-                    (str(filepath), cam_index, date, file_start_time, file_end_time, file_duration, identity),
-                )
-                self.conn.commit()
-                return cursor.rowcount > 0
-            except Exception as e:
-                logger.error("DB error in add_file_task for %s: %s", filepath, e)
-                self.conn.rollback()
-                raise
+        return self.add_file_tasks_batch([{
+            "filepath": filepath,
+            "cam_index": cam_index,
+            "date": date,
+            "file_start_time": file_start_time,
+            "file_end_time": file_end_time,
+            "file_duration": file_duration,
+        }])[0] > 0
 
     def add_file_tasks_batch(self, tasks: list[dict]) -> tuple[int, int]:
         """Batch-register scanned file tasks inside one transaction (returns (added, skipped))."""
@@ -572,7 +561,6 @@ class VlogDatabase:
                             error_msg: str | None = None, *, fingerprint: str | None = None):
         with self._lock:
             try:
-                import json
                 # 兼容 set_analysis_result(filepath, segments) 的双参数调用形式
                 if isinstance(status, (list, tuple)) or (isinstance(status, str) and status.strip().startswith("[") and not segments):
                     segments = status
@@ -724,30 +712,39 @@ class VlogDatabase:
                 logger.warning("Failed to sync timeline segments to DB: %s", e)
                 self.conn.rollback()
 
+    def _query_active_segments(self, select_expr: str, filepath_or_id: str | int, *, suffix: str = ""):
+        if isinstance(filepath_or_id, int):
+            sql = f"SELECT {select_expr} FROM segments s WHERE s.file_id = ? AND s.state IN {_ACTIVE_STATES_SQL} {suffix}"
+            param = filepath_or_id
+        else:
+            sql = (
+                f"SELECT {select_expr} FROM segments s JOIN file_tasks ft ON s.file_id = ft.id "
+                f"WHERE ft.filepath = ? AND s.state IN {_ACTIVE_STATES_SQL} {suffix}"
+            )
+            param = str(filepath_or_id)
+        return self.conn.execute(sql, (param,)).fetchone()
+
+    def _read_one(self, sql: str, params: tuple, op: str, *, reraise: bool = False):
+        with self._lock:
+            if self._conn is None:
+                return None
+            try:
+                return self.conn.execute(sql, params).fetchone()
+            except Exception as e:
+                if self._conn is None:
+                    return None
+                logger.error("DB error in %s: %s", op, e)
+                if reraise:
+                    raise
+                return None
+
     def has_dynamic_segments_for_file(self, filepath_or_id: str | int) -> bool:
         """快速检查指定文件在 SQLite 中是否存在活跃动态切片 (LIMIT 1 极速短路)."""
         with self._lock:
             if self._conn is None:
                 return False
             try:
-                if isinstance(filepath_or_id, int):
-                    row = self.conn.execute(
-                        """SELECT 1 FROM segments
-                           WHERE file_id = ?
-                             AND state IN ('DYNAMIC', 'DYNAMIC_AUDIO', 'PRESENCE', 'NIGHT_STATIONARY', 'MICRO_MOTION')
-                           LIMIT 1""",
-                        (filepath_or_id,),
-                    ).fetchone()
-                else:
-                    row = self.conn.execute(
-                        """SELECT 1 FROM segments s
-                           JOIN file_tasks ft ON s.file_id = ft.id
-                           WHERE ft.filepath = ?
-                             AND s.state IN ('DYNAMIC', 'DYNAMIC_AUDIO', 'PRESENCE', 'NIGHT_STATIONARY', 'MICRO_MOTION')
-                           LIMIT 1""",
-                        (str(filepath_or_id),),
-                    ).fetchone()
-                return row is not None
+                return self._query_active_segments("1", filepath_or_id, suffix="LIMIT 1") is not None
             except Exception as e:
                 logger.error("DB error in has_dynamic_segments_for_file: %s", e)
                 return False
@@ -758,21 +755,7 @@ class VlogDatabase:
             if self._conn is None:
                 return 0.0
             try:
-                if isinstance(filepath_or_id, int):
-                    row = self.conn.execute(
-                        """SELECT COALESCE(SUM(end_time - start_time), 0.0) FROM segments
-                           WHERE file_id = ?
-                             AND state IN ('DYNAMIC', 'DYNAMIC_AUDIO', 'PRESENCE', 'NIGHT_STATIONARY', 'MICRO_MOTION')""",
-                        (filepath_or_id,),
-                    ).fetchone()
-                else:
-                    row = self.conn.execute(
-                        """SELECT COALESCE(SUM(s.end_time - s.start_time), 0.0) FROM segments s
-                           JOIN file_tasks ft ON s.file_id = ft.id
-                           WHERE ft.filepath = ?
-                             AND s.state IN ('DYNAMIC', 'DYNAMIC_AUDIO', 'PRESENCE', 'NIGHT_STATIONARY', 'MICRO_MOTION')""",
-                        (str(filepath_or_id),),
-                    ).fetchone()
+                row = self._query_active_segments("COALESCE(SUM(s.end_time - s.start_time), 0.0)", filepath_or_id)
                 return float(row[0]) if row and row[0] is not None else 0.0
             except Exception as e:
                 logger.error("DB error in get_dynamic_duration_for_file: %s", e)
@@ -824,32 +807,18 @@ class VlogDatabase:
         return {"prescreen": n_pre, "analysis": n_ana}
 
     def get_file_task_summary(self, filepath: str) -> dict | None:
-        with self._lock:
-            if self._conn is None:
-                return None
-            try:
-                row = self.conn.execute(
-                    "SELECT id, filepath, prescreen_status, analysis_status FROM file_tasks WHERE filepath=?",
-                    (str(filepath),)
-                ).fetchone()
-                return dict(row) if row else None
-            except Exception as e:
-                logger.error("DB error in get_file_task_summary: %s", e)
-                return None
+        row = self._read_one(
+            "SELECT id, filepath, prescreen_status, analysis_status FROM file_tasks WHERE filepath=?",
+            (str(filepath),), "get_file_task_summary",
+        )
+        return dict(row) if row else None
 
     def get_file_task(self, filepath: str) -> dict | None:
-        with self._lock:
-            if self._conn is None:
-                return None
-            try:
-                row = self.conn.execute(
-                    "SELECT * FROM file_tasks WHERE filepath=?",
-                    (str(filepath),)
-                ).fetchone()
-                return dict(row) if row else None
-            except Exception as e:
-                logger.error("DB error in get_file_task for %s: %s", filepath, e)
-                return None
+        row = self._read_one(
+            "SELECT * FROM file_tasks WHERE filepath=?",
+            (str(filepath),), f"get_file_task for {filepath}",
+        )
+        return dict(row) if row else None
 
     def first_source_path(self, date: str, cam_index: int) -> str | None:
         with self._lock:
@@ -1003,14 +972,10 @@ class VlogDatabase:
                 raise
 
     def get_render_task(self, date: str, cam_index: int) -> dict | None:
-        with self._lock:
-            if self._conn is None:
-                return None
-            row = self.conn.execute(
-                "SELECT * FROM render_tasks WHERE date=? AND cam_index=?",
-                (date, cam_index),
-            ).fetchone()
-            return dict(row) if row else None
+        row = self._read_one(
+            "SELECT * FROM render_tasks WHERE date=? AND cam_index=?", (date, cam_index), "get_render_task", reraise=True,
+        )
+        return dict(row) if row else None
 
     def get_all_render_tasks(self) -> dict[tuple[str, int], dict]:
         # Older read-only archives have the same keys and fewer delivery summary columns.
@@ -1019,38 +984,19 @@ class VlogDatabase:
             return {(r["date"], r["cam_index"]): dict(r) for r in rows}
 
     def is_render_completed(self, date: str, cam_index: int) -> bool:
-        with self._lock:
-            if self._conn is None:
-                return False
-            try:
-                row = self.conn.execute(
-                    "SELECT status FROM render_tasks WHERE date=? AND cam_index=?",
-                    (date, cam_index),
-                ).fetchone()
-                return row is not None and row["status"] == "COMPLETED"
-            except Exception as e:
-                if self._conn is None:
-                    return False
-                logger.error("DB error in is_render_completed: %s", e)
-                raise
+        row = self._read_one(
+            "SELECT status FROM render_tasks WHERE date=? AND cam_index=?", (date, cam_index), "is_render_completed", reraise=True,
+        )
+        return row is not None and row["status"] == "COMPLETED"
 
     def get_pending_file_count_for_date(self, date: str, cam_index: int) -> int:
-        with self._lock:
-            if self._conn is None:
-                return 0
-            try:
-                row = self.conn.execute(
-                    """SELECT COUNT(*) as cnt FROM file_tasks
-                       WHERE date=? AND cam_index=? AND
-                       (prescreen_status='PENDING' OR (prescreen_status='SUSPICIOUS' AND analysis_status='PENDING'))""",
-                    (date, cam_index)
-                ).fetchone()
-                return row["cnt"] if row else 0
-            except Exception as e:
-                if self._conn is None:
-                    return 0
-                logger.error("DB error in get_pending_file_count_for_date: %s", e)
-                return 0
+        row = self._read_one(
+            """SELECT COUNT(*) as cnt FROM file_tasks
+               WHERE date=? AND cam_index=? AND
+               (prescreen_status='PENDING' OR (prescreen_status='SUSPICIOUS' AND analysis_status='PENDING'))""",
+            (date, cam_index), "get_pending_file_count_for_date",
+        )
+        return row["cnt"] if row else 0
 
 
 

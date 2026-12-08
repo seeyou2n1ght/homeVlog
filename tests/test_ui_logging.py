@@ -14,7 +14,6 @@ from src.ui import (
 )
 from src.core.utils import (
     setup_logging,
-    get_logger,
     register_dashboard,
     unregister_dashboard,
     size_metrics,
@@ -27,13 +26,6 @@ def test_size_metrics_keeps_decimal_and_binary_units_explicit():
     assert metrics["output_size_mb"] == pytest.approx(8003.89)
     assert metrics["output_size_mib"] == pytest.approx(7633.10)
     assert metrics["output_size_gb"] == pytest.approx(8.004)
-
-
-def test_subsystem_adapter_and_contextual_formatter(tmp_path):
-    """验证子系统上下文 Logger 能够正确注入 subsystem 标签并被格式化器解析。"""
-    logger = get_logger("my_subsystem")
-    assert logger.extra["subsystem"] == "my_subsystem"
-    logger.info("Test contextual message from subsystem")
 
 
 def test_error_log_and_jsonl_separation(tmp_path):
@@ -54,15 +46,14 @@ def test_error_log_and_jsonl_separation(tmp_path):
     latest_err = err_logs[-1]
     latest_jsonl = jsonl_logs[-1]
 
-    sub_logger = get_logger("diagnostics")
+    base_logger = logging.getLogger("homevlog")
     test_token_info = f"TEST_INFO_{time.time_ns()}"
     test_token_warn = f"TEST_WARN_{time.time_ns()}"
 
-    sub_logger.info(test_token_info)
-    sub_logger.warning(test_token_warn)
+    base_logger.info(test_token_info, extra={"subsystem": "diagnostics"})
+    base_logger.warning(test_token_warn, extra={"subsystem": "diagnostics"})
 
     # 刷新 handlers
-    base_logger = logging.getLogger("homevlog")
     for h in base_logger.handlers:
         h.flush()
 
@@ -88,6 +79,7 @@ def test_error_log_and_jsonl_separation(tmp_path):
 
 def test_dashboard_alert_bridge():
     """验证当仪表盘激活时，WARNING/ERROR 日志通过桥接器无缝送入仪表盘告警区。"""
+    setup_logging()
     dash = PipelineDashboard(
         date="20260903",
         cam_index=0,
@@ -97,9 +89,9 @@ def test_dashboard_alert_bridge():
     )
     register_dashboard(dash)
     try:
-        sub_logger = get_logger("scheduler")
+        base_logger = logging.getLogger("homevlog")
         alert_msg = f"Alert_test_{time.time_ns()}"
-        sub_logger.warning(alert_msg)
+        base_logger.warning(alert_msg, extra={"subsystem": "scheduler"})
 
         found = any(alert_msg in a for a in dash.recent_alerts)
         assert found, "Warning log was not routed to dashboard recent_alerts"

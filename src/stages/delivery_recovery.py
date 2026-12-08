@@ -20,7 +20,7 @@ def _identity(path):
     path=Path(path)
     if path.is_symlink():raise DeliveryRecoveryError(f'Unsafe delivery asset: {path}')
     if not path.exists():return None
-    if path.is_symlink() or not path.is_file():raise DeliveryRecoveryError(f'Unsafe delivery asset: {path}')
+    if not path.is_file():raise DeliveryRecoveryError(f'Unsafe delivery asset: {path}')
     before=path.stat()
     result={'size':before.st_size,'sha256':content_sha256(path)}
     after=path.stat()
@@ -39,16 +39,16 @@ def _io_admission():
     finally:disk.release()
 
 
-def prepare_transaction(backup,output,sources,targets,*,fingerprint=None,context=None,keep_previous=False):
+def prepare_transaction(backup,output,sources,targets,*,fingerprint=None,context=None):
     with _io_admission():
-        return _prepare_transaction(backup,output,sources,targets,fingerprint=fingerprint,context=context,keep_previous=keep_previous)
+        return _prepare_transaction(backup,output,sources,targets,fingerprint=fingerprint,context=context)
 
 
-def _prepare_transaction(backup,output,sources,targets,*,fingerprint=None,context=None,keep_previous=False):
+def _prepare_transaction(backup,output,sources,targets,*,fingerprint=None,context=None):
     if any(not target.resolve().is_relative_to(output.parent.resolve()) for target in targets):
         raise DeliveryRecoveryError('Delivery target escapes output directory')
     journal={'version':1,'state':'PREPARED','output':str(output.resolve()),'context':context,
-             'fingerprint':fingerprint,'keep_previous':keep_previous,'assets':[]}
+             'fingerprint':fingerprint,'assets':[]}
     candidates={str(target.resolve()):source for source,target in sources}
     for index,target in enumerate(targets):
         source=candidates.get(str(target.resolve()))
@@ -184,31 +184,7 @@ def _recover_transaction(backup, *, mark_pending=None):
 
 def recover_output(output, *, mark_pending=None):
     reject_legacy_recovery(Path(output).parent, output)
-    repaired=0
-    for backup in Path(output).parent.glob('.delivery_backup_*'):
-        if backup.is_symlink():raise DeliveryRecoveryError(f'Linked recovery directory requires explicit inspection: {backup}')
-        transaction=backup/'transaction.json'
-        if transaction.exists():
-            journal=json.loads(transaction.read_text(encoding='utf-8'))
-            if (journal.get('state')=='COMMITTED' and journal.get('keep_previous')
-                    and os.path.normcase(journal.get('output',''))==os.path.normcase(str(Path(output).resolve()))
-                    and not (backup/'review_history.json').exists()):
-                with _io_admission():
-                    assets={}
-                    if journal.get('version')!=1 or len(journal.get('assets',[]))!=4:
-                        raise DeliveryRecoveryError('Invalid committed review journal')
-                    for index,entry in enumerate(journal['assets']):
-                        if entry['backup']!=str(index):raise DeliveryRecoveryError('Invalid history binding')
-                        if entry['old'] is not None:
-                            if _identity(backup/str(index))!=entry['old']:
-                                raise DeliveryRecoveryError('Previous review asset changed')
-                            assets[Path(entry['target']).name]=str(index)
-                    atomic_json(backup/'review_history.json',{'version':1,'output':journal['output'],
-                                'committed_at':journal['committed_at'],'assets':assets})
-                    repaired+=1
-            continue
-        if (backup/'review_history.json').exists():continue
     pending=pending_transactions(Path(output).parent,output=output)
     if len(pending)>1:raise DeliveryRecoveryError('Multiple interrupted packages; retain for explicit inspection')
     for backup in pending:recover_transaction(backup,mark_pending=mark_pending)
-    return len(pending)+repaired
+    return len(pending)

@@ -116,7 +116,7 @@ def mock_config(temp_test_dir):
             "prescreen_gpu_policy": "alternating",
         },
         "detection": {
-            "prescreen_mode": "stream_fps",
+            "prescreen_mode": "keyframes",
             "prescreen_parallel": 2,
             "prescreen_segments": 10,
             "prescreen_resolution": "320x180",
@@ -362,19 +362,19 @@ def commit(path,value):
     atomic(path,value)
     if phase=='committed' and value['state']=='COMMITTED':pause()
 delivery_recovery.atomic_json=commit
-with promote_vlog_assets(candidate,output,{'render':{'generate_subtitles':False}},fingerprint='candidate',keep_previous=sys.argv[5]=='1',
+with promote_vlog_assets(candidate,output,{'render':{'generate_subtitles':False}},fingerprint='candidate',
                          context={'role':'pipeline','date':'20260901','cam_index':0}):
     save_manifest(output,'candidate')
     db=VlogDatabase(db_path=sys.argv[4]);db.set_render_status('20260901',0,'COMPLETED',output_file=str(output));db.close()
     if phase=='database':pause()
 ''',encoding='utf-8')
     owned=[]
-    def start(candidate,output,database,phase,keep_previous=False):
+    def start(candidate,output,database,phase):
         environment=os.environ.copy();environment['PYTHONPATH']=str(Path(__file__).resolve().parents[1])
         executable=sys.executable
         if os.name=='nt' and sys.prefix!=sys.base_prefix:
             executable=sys._base_executable;environment['__PYVENV_LAUNCHER__']=sys.executable
-        process=subprocess.Popen([executable,str(script),str(candidate),str(output),str(phase),str(database),'1' if keep_previous else '0'],
+        process=subprocess.Popen([executable,str(script),str(candidate),str(output),str(phase),str(database)],
                                  env=environment,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         owned.append(process)
         assert process.stdout.readline().strip()=='READY',process.communicate(timeout=5)

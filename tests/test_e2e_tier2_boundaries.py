@@ -18,7 +18,7 @@ import pytest
 from src.algorithms.filters import AudioEnergyVAD
 from src.core import config as core_config
 from src.core.database import VlogDatabase
-from src.hardware import autotune, scheduler
+from src.hardware import scheduler
 from src.hardware.ffmpeg import FFmpegProcessRegistry
 from src.stages.companion import bind_delivery_mapping
 from src.stages.detector import MotionDetector
@@ -662,25 +662,6 @@ def test_t2_f10_05_double_release_defense_in_exception_handler(mock_config):
 # ============================================================================
 # Feature F11: Regression & Doctor Corners (5 tests)
 # ============================================================================
-
-def test_t2_f11_01_doctor_behavior_in_headless_cpu_only_environment():
-    """TC-T2-F11-01: Autotune with has_cuda=False recommends software config cleanly."""
-    snap = autotune.HardwareSnapshot(
-        cpu_logical=8,
-        cpu_physical=4,
-        ram_total_gb=16.0,
-        has_cuda=False,
-        nv_device_count=0,
-        nv_device_name="",
-        nv_vram_mb=0,
-        nv_driver_version="",
-        has_nvenc=False,
-        has_qsv=False,
-    )
-    rec = autotune.compute_optimal_concurrency(snap)
-    assert rec["hardware"]["device"] == "cpu"
-    assert rec["scheduler"]["max_nv_decoders"] == 0
-
 
 def test_t2_f11_02_low_storage_space_warning(tmp_path):
     """TC-T2-F11-02: Target disk free space < 20GB detected via check_disk_space."""

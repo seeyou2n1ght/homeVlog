@@ -152,23 +152,7 @@ class RichConsoleBridgeHandler(logging.Handler):
             self.handleError(record)
 
 
-class SubsystemAdapter(logging.LoggerAdapter):
-    """自动绑定子系统名称的 Logger 适配器。"""
-
-    def process(self, msg, kwargs):
-        extra = kwargs.get("extra", {})
-        if "subsystem" not in extra:
-            extra["subsystem"] = self.extra.get("subsystem", "core")
-        kwargs["extra"] = extra
-        return msg, kwargs
-
-
-def get_logger(subsystem: str = "core") -> logging.LoggerAdapter:
-    """获取绑定了指定子系统上下文的 Logger 适配器。"""
-    base_logger = logging.getLogger("homevlog")
-    if not base_logger.handlers:
-        setup_logging()
-    return SubsystemAdapter(base_logger, {"subsystem": subsystem})
+from src.core.identity import ts_to_unix  # re-exported for legacy callers
 
 
 def cleanup_stale_logs(retention_days: int = 7) -> int:
@@ -275,12 +259,6 @@ def setup_logging(level_override: int | None = None) -> logging.Logger:
     logger.addHandler(sh)
 
     return logger
-
-
-def ts_to_unix(ts_str: str) -> float:
-    """Parse YYYYMMDDHHMMSS timestamp to Unix epoch seconds."""
-    t = time.strptime(ts_str, "%Y%m%d%H%M%S")
-    return time.mktime(t)
 
 
 def parse_res(spec: str) -> tuple[int, int]:

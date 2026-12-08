@@ -106,22 +106,29 @@ class YoloVerifier:
                 YoloVerifier._shared_key = model_key
         self.model = YoloVerifier._shared_model
         
+    @staticmethod
+    def _build_telemetry(
+        status: str, *, duration: float = 0.0, lock_wait: float = 0.0, infer_time: float = 0.0,
+        frames: int = 0, candidates: int = 0, confirmed: int = 0, rejected: int = 0,
+    ) -> dict[str, Any]:
+        return {
+            "yolo_duration": round(duration, 3),
+            "yolo_lock_wait": round(lock_wait, 3),
+            "yolo_infer_time": round(infer_time, 3),
+            "yolo_frames": frames,
+            "yolo_candidate_segments": candidates,
+            "yolo_confirmed_segments": confirmed,
+            "yolo_rejected_segments": rejected,
+            "yolo_status": status,
+        }
+
     def verify(self, filepath: str, segments: list, gpu: str = "qsv", device: str | None = None,
                frames_buffer: dict | None = None, analysis_fps: float = 5.0,
                labels: list | None = None) -> list:
         """Bounded inference over shared JPEGs. Missing evidence never means a negative result."""
         t_yolo_start = time.monotonic()
         if not self.enabled:
-            self.last_telemetry = {
-                "yolo_duration": 0.0,
-                "yolo_lock_wait": 0.0,
-                "yolo_infer_time": 0.0,
-                "yolo_frames": 0,
-                "yolo_candidate_segments": 0,
-                "yolo_confirmed_segments": 0,
-                "yolo_rejected_segments": 0,
-                "yolo_status": "DISABLED",
-            }
+            self.last_telemetry = self._build_telemetry("DISABLED")
             return segments
         import cv2
         import torch
@@ -270,16 +277,14 @@ class YoloVerifier:
             for i in counts:
                 segments[i].needs_review = True
                 segments[i].review_reason = "YOLO_FAILED"
-            self.last_telemetry = {
-                "yolo_duration": round(time.monotonic() - t_yolo_start, 3),
-                "yolo_lock_wait": round(yolo_lock_wait_total, 3),
-                "yolo_infer_time": round(yolo_infer_total, 3),
-                "yolo_frames": yolo_frames_total,
-                "yolo_candidate_segments": len(counts),
-                "yolo_confirmed_segments": 0,
-                "yolo_rejected_segments": 0,
-                "yolo_status": "FAILED",
-            }
+            self.last_telemetry = self._build_telemetry(
+                "FAILED",
+                duration=time.monotonic() - t_yolo_start,
+                lock_wait=yolo_lock_wait_total,
+                infer_time=yolo_infer_total,
+                frames=yolo_frames_total,
+                candidates=len(counts),
+            )
             return segments
 
         for i, count in counts.items():
@@ -362,16 +367,16 @@ class YoloVerifier:
                     seg.review_reason = "YOLO_NEGATIVE_REQUIRES_AUDIT"
                     rejected_count += 1
 
-        self.last_telemetry = {
-            "yolo_duration": round(time.monotonic() - t_yolo_start, 3),
-            "yolo_lock_wait": round(yolo_lock_wait_total, 3),
-            "yolo_infer_time": round(yolo_infer_total, 3),
-            "yolo_frames": yolo_frames_total,
-            "yolo_candidate_segments": len(counts),
-            "yolo_confirmed_segments": confirmed_count,
-            "yolo_rejected_segments": rejected_count,
-            "yolo_status": "OK",
-        }
+        self.last_telemetry = self._build_telemetry(
+            "OK",
+            duration=time.monotonic() - t_yolo_start,
+            lock_wait=yolo_lock_wait_total,
+            infer_time=yolo_infer_total,
+            frames=yolo_frames_total,
+            candidates=len(counts),
+            confirmed=confirmed_count,
+            rejected=rejected_count,
+        )
         from src.algorithms.segment import resolve_presence_segments
         cfg = getattr(self, "config", None) or {}
         pres_cfg = cfg.get("presence", {})

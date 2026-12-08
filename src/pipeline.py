@@ -55,19 +55,48 @@ from src.core.utils import (
     register_dashboard,
     unregister_dashboard,
 )
-from dataclasses import dataclass, field
-from contextlib import nullcontext
 from src.hardware.monitor import get_monitor, get_perf, PerfRecord
-
-logger = logging.getLogger("homevlog")
-
-
-
 from src.stages.pipeline_types import (
     PipelineTask,
     AnalysisQueue,
     RenderMessageQueue,
 )
+
+logger = logging.getLogger("homevlog")
+
+_ACTIVE_STATES = frozenset({"DYNAMIC", "DYNAMIC_AUDIO", "PRESENCE", "NIGHT_STATIONARY", "MICRO_MOTION"})
+_SKIP_OR_FAIL_STATUSES = frozenset({"FAILED", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT"})
+
+
+def _is_seg_dynamic(seg) -> bool:
+    if isinstance(seg, dict):
+        return seg.get("state") in _ACTIVE_STATES
+    return getattr(seg, "state", "") in _ACTIVE_STATES or bool(getattr(seg, "is_dynamic", False))
+
+
+def _row_dynamic_duration(db: VlogDatabase, row: dict, filepath: str) -> float | None:
+    segs = row.get("segments")
+    if segs:
+        try:
+            return sum(
+                float(s.get("end_time", 0.0) - s.get("start_time", 0.0))
+                if isinstance(s, dict) else float(s.end_time - s.start_time)
+                for s in segs if _is_seg_dynamic(s)
+            )
+        except Exception:
+            return 0.0
+    if hasattr(db, "get_dynamic_duration_for_file") and row.get("prescreen_status") != "STATIC":
+        return float(db.get_dynamic_duration_for_file(filepath))
+    return None
+
+
+def _serialize_row_segments(row: dict) -> list[tuple[float, float, str]]:
+    return [
+        (float(s["start_time"]), float(s["end_time"]), str(s["state"]))
+        if isinstance(s, dict)
+        else (float(s.start_time), float(s.end_time), str(s.state))
+        for s in row.get("segments", [])
+    ]
 
 
 def _compute_qsv_queue_weight(
@@ -229,8 +258,6 @@ class StreamingOrchestrator:
         self.render_finished_event = threading.Event()
         self.batch_paths = []
         self.rendered_batch_by_file: dict[str, int] = {}
-        self.preencoded_audio_path: Path | None = None
-        self.preencoded_audio_durations: list[float] | None = None
         self.batch_lock = threading.Lock()
         self.error_lock = threading.Lock()
         self.errors: list[str] = []
@@ -269,7 +296,6 @@ class StreamingOrchestrator:
             self.abort_event.set()
             self.stop_event.set()
             self.render_finished_event.set()
-            from src.hardware.ffmpeg import FFmpegProcessRegistry
             FFmpegProcessRegistry.kill_all()
 
         finally:
@@ -283,7 +309,6 @@ class StreamingOrchestrator:
 
     def _stop_for_unconfirmed_media(self, context: str, error: MediaTerminationUnconfirmed):
         """Stop producers before a quarantined reader can overlap a retry."""
-        from src.hardware.ffmpeg import FFmpegProcessRegistry
         self._media_cleanup_failure = f"{context} cleanup unconfirmed: {error}"
         self.abort_event.set()
         self.stop_event.set()
@@ -292,9 +317,17 @@ class StreamingOrchestrator:
         FFmpegProcessRegistry.kill_all()
         logger.error("Stopping pipeline with unresolved media reader: %s", self._media_cleanup_failure)
 
+    def _handle_unconfirmed_stage_stop(self, stage: str, filepath: str, exc: MediaTerminationUnconfirmed) -> None:
+        self._stop_for_unconfirmed_media(f"{stage} {Path(filepath).name}", exc)
+        setter = self.db.set_prescreen_result if stage == "prescreen" else self.db.set_analysis_result
+        try:
+            setter(filepath, "FAILED", "", error_msg=str(exc))
+        except Exception:
+            logger.exception("Cannot persist FAILED after unconfirmed %s stop: %s", stage, filepath)
+            self._add_error(f"{stage} FAILED persistence failed: {Path(filepath).name}")
+
     def _stop_for_storage_unavailable(self, context: str, error: BaseException):
         """Abort workers when source storage goes offline so pending files stay PENDING."""
-        from src.hardware.ffmpeg import FFmpegProcessRegistry
         with self.error_lock:
             if self._storage_unavailable_failure is not None:
                 return
@@ -342,7 +375,7 @@ class StreamingOrchestrator:
 
     def _lookahead_prefetch_worker(self):
         """后台异步 I/O Worker：超前拉取即将压制的源文件至本地 SSD，消除 GPU 串行 I/O 等待气泡。"""
-        from src.algorithms.segment import ACTIVE_STATES, SegmentState
+        from src.algorithms.segment import SegmentState
         from src.stages.renderer import _stage_source_for_render
         from src.stages.timeline import build_timeline_from_rows
 
@@ -403,7 +436,7 @@ class StreamingOrchestrator:
         else:
             if status == "SUSPICIOUS":
                 status = task["analysis_status"]
-            elif status not in ("STATIC", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT"):
+            elif status != "STATIC" and status not in _SKIP_OR_FAIL_STATUSES:
                 status = "FAILED"
             self.render_batch_queue.put({"filepath": task["filepath"], "status": status})
 
@@ -480,19 +513,12 @@ class StreamingOrchestrator:
                         )
                         if audio_events:
                             res["status"] = "SUSPICIOUS"
-                            res["result_json"] = json.dumps({
-                                "mode": "keyframes_audio_gate",
-                                "visual_result": visual_result,
-                                "audio_events": audio_events,
-                                "vad_stats": audio_stats,
-                            })
-                        else:
-                            res["result_json"] = json.dumps({
-                                "mode": "keyframes_audio_gate",
-                                "visual_result": visual_result,
-                                "audio_events": [],
-                                "vad_stats": audio_stats,
-                            })
+                        res["result_json"] = json.dumps({
+                            "mode": "keyframes_audio_gate",
+                            "visual_result": visual_result,
+                            "audio_events": audio_events or [],
+                            "vad_stats": audio_stats,
+                        })
                     except MediaTerminationUnconfirmed:
                         raise
                     except Exception as exc:
@@ -549,16 +575,11 @@ class StreamingOrchestrator:
                 )
 
                 if res["status"] == "SUSPICIOUS":
-                    res_json = result_json
-                    task["prescreen_result"] = res_json
+                    task["prescreen_result"] = result_json
                     task["processing_fingerprint"] = fingerprint
-                    if "keyframes_audio_gate" in res_json:
+                    if extra.get("mode") == "keyframes_audio_gate":
                         task["is_audio_gated_static"] = True
-                        try:
-                            gate_data = json.loads(res_json)
-                            task["audio_events"] = gate_data.get("audio_events", [])
-                        except Exception:
-                            task["audio_events"] = []
+                        task["audio_events"] = extra.get("audio_events", [])
                     self._queue_analysis_task(task)
                     if not self._analysis_warmup_event.is_set():
                         if self.analysis_queue.qsize() >= 10 or self.prescreen_queue.empty():
@@ -589,12 +610,7 @@ class StreamingOrchestrator:
                     self._sync_queue_levels()
 
             except MediaTerminationUnconfirmed as exc:
-                self._stop_for_unconfirmed_media(f"prescreen {Path(filepath).name}", exc)
-                try:
-                    self.db.set_prescreen_result(filepath, "FAILED", "", error_msg=str(exc))
-                except Exception:
-                    logger.exception("Cannot persist FAILED after unconfirmed prescreen stop: %s", filepath)
-                    self._add_error(f"prescreen FAILED persistence failed: {Path(filepath).name}")
+                self._handle_unconfirmed_stage_stop("prescreen", filepath, exc)
                 break
             except InputStorageUnavailable as exc:
                 self._stop_for_storage_unavailable(f"prescreen {Path(filepath).name}", exc)
@@ -726,9 +742,7 @@ class StreamingOrchestrator:
                         "decode_time_s": 0.0,
                         "analysis_time_s": 0.0,
                         "yolo_time_s": 0.0,
-                        "analysis_queue_wait_s": round(
-                            max(0.0, t0 - float(task.get("_analysis_queued_at") or t0)), 3
-                        ),
+                        "analysis_queue_wait_s": round(analysis_queue_wait, 3),
                     },
                     start_time=round(t0, 3),
                     end_time=round(t_ana_done, 3),
@@ -872,19 +886,7 @@ class StreamingOrchestrator:
                             "dynamic_duration": effective_dyn_dur,
                         }
                     )
-                    if self.dashboard is not None:
-                        el_s = max(0.1, time.monotonic() - self._analysis_t0)
-                        n_done = self.dashboard.analysis_done + 1
-                        task_el = max(0.1, time.monotonic() - t0)
-                        frames_done = lp.get("frames", 0)
-                        fps_val = frames_done / task_el if frames_done else 0.0
-                        hw_label = {"qsv": "核显", "cpu": "CPU"}.get(effective_gpu, "独显")
-                        speed_str = f"{fps_val:.1f} 帧/秒（{hw_label}解码）" if fps_val > 0 else f"均速 {el_s / n_done:.1f}s/个"
-                        self.dashboard.update_analysis(
-                            completed=n_done,
-                            speed_str=speed_str,
-                        )
-                        self._sync_queue_levels()
+                    self._update_analysis_dashboard(t0, lp.get("frames", 0), effective_gpu)
                 finally:
                     if isinstance(yolo_buffer, dict):
                         yolo_buffer.clear()
@@ -931,30 +933,53 @@ class StreamingOrchestrator:
                     worker=worker_id or "ana",
                 )
             )
-            self.render_batch_queue.put(
-                {"filepath": filepath, "status": queue_status}
-            )
-
-            if self.dashboard is not None:
-                el_s = max(0.1, time.monotonic() - self._analysis_t0)
-                n_done = self.dashboard.analysis_done + 1
-                task_el = max(0.1, time.monotonic() - t0)
-                frames_done = detector_lp.get("frames", 0)
-                fps_val = frames_done / task_el if frames_done else 0.0
-                hw_label = {"qsv": "核显", "cpu": "CPU"}.get(gpu, "独显")
-                speed_str = f"{fps_val:.1f} 帧/秒（{hw_label}解码）" if fps_val > 0 else f"均速 {el_s / n_done:.1f}s/个"
-                self.dashboard.update_analysis(
-                    completed=n_done,
-                    speed_str=speed_str,
-                )
-                self._sync_queue_levels()
+            self.render_batch_queue.put({"filepath": filepath, "status": queue_status})
+            self._update_analysis_dashboard(t0, decode_frames, gpu)
             return None
+
+    def _update_analysis_dashboard(self, t0: float, frames_done: int, gpu: str) -> None:
+        if self.dashboard is None:
+            return
+        now = time.monotonic()
+        n_done = self.dashboard.analysis_done + 1
+        fps_val = frames_done / max(0.1, now - t0) if frames_done else 0.0
+        hw_label = {"qsv": "核显", "cpu": "CPU"}.get(gpu, "独显")
+        speed_str = (
+            f"{fps_val:.1f} 帧/秒（{hw_label}解码）"
+            if fps_val > 0 else f"均速 {max(0.1, now - self._analysis_t0) / n_done:.1f}s/个"
+        )
+        self.dashboard.update_analysis(completed=n_done, speed_str=speed_str)
+        self._sync_queue_levels()
+
+    def _record_analysis_error(
+        self, filepath: str, exc: Exception, t_start: float,
+        q_wait: float, gpu_label: str, worker_id: str, perf, *, async_post: bool = False,
+    ) -> None:
+        if self._is_source_dir_offline([filepath]):
+            self._stop_for_storage_unavailable(f"analysis {Path(filepath).name}", exc)
+            return
+        logger.exception("Streaming: %sanalysis failed for %s", "async post-" if async_post else "", filepath)
+        self.db.set_analysis_result(filepath, "FAILED", "", error_msg=str(exc))
+        self._add_error(f"analysis failed: {Path(filepath).name}")
+        t_err = time.monotonic()
+        perf.add(
+            PerfRecord(
+                stage="analysis",
+                file=Path(filepath).name,
+                gpu=gpu_label,
+                duration=round(t_err - t_start, 3),
+                extra={"status": "ERROR", "analysis_queue_wait_s": round(q_wait, 3)},
+                start_time=round(t_start, 3),
+                end_time=round(t_err, 3),
+                worker=worker_id or "ana",
+            )
+        )
+        self.render_batch_queue.put({"filepath": filepath, "status": "FAILED"})
 
     def _analysis_worker(
         self,
         fixed_gpu: str | None = None,
         worker_id: str = "",
-        cpu_max_duration_s: float | None = None,
     ):
         """分析 Worker：对 SUSPICIOUS 文件进行运动检测与目标验证 (支持异构自适应工作窃取)。"""
         default_gpu = "cpu" if fixed_gpu == "cpu" else "qsv"
@@ -993,14 +1018,7 @@ class StreamingOrchestrator:
                 task = None
                 is_stolen = False
                 try:
-                    if cpu_max_duration_s is not None:
-                        if hasattr(self.analysis_queue, "get_short"):
-                            task = self.analysis_queue.get_short(
-                                timeout=0.5, max_duration=cpu_max_duration_s
-                            )
-                        else:
-                            task = self.analysis_queue.get(timeout=0.5)
-                    elif is_cuda_heavy_worker:
+                    if is_cuda_heavy_worker:
                         # 1. 优先消费夜间巨型长任务 (>= heavy_dur, LPT)
                         if hasattr(self.analysis_queue, "has_heavy_tasks") and self.analysis_queue.has_heavy_tasks(heavy_dur):
                             task = self.analysis_queue.get_heavy(timeout=0.5, min_duration=heavy_dur)
@@ -1018,14 +1036,6 @@ class StreamingOrchestrator:
                     else:
                         task = self.analysis_queue.get(timeout=0.5)
                 except queue.Empty:
-                    if cpu_max_duration_s is not None and self.prescreen_queue.unfinished_tasks == 0:
-                        has_short = (
-                            self.analysis_queue.has_short_tasks(cpu_max_duration_s)
-                            if hasattr(self.analysis_queue, "has_short_tasks")
-                            else not self.analysis_queue.empty()
-                        )
-                        if not has_short:
-                            break
                     continue
 
                 filepath = task["filepath"]
@@ -1069,23 +1079,21 @@ class StreamingOrchestrator:
 
                     allow_defer = "_execute_analysis_task" not in self.__dict__
                     extra_kw = {"defer_post": True} if allow_defer else {}
+                    gpu_label = "adaptive"
 
                     if fixed_gpu is not None:
-                        gpu = fixed_gpu
-                        if gpu == "cuda":
+                        gpu_label = fixed_gpu
+                        if fixed_gpu == "cuda":
                             if detector_cuda is None:
                                 detector_cuda = MotionDetector(self.config, decode_gpu="cuda")
                             detector = detector_cuda
                         else:
                             detector = default_detector
-                        post_fn = self._execute_analysis_task(
-                            task, filepath, file_start_offset, detector, yolo_verifier, gpu, perf, t0, worker_id=worker_id, **extra_kw
-                        )
                     elif is_cuda_heavy_worker:
+                        gpu_label = "cuda"
                         if detector_cuda is None:
                             detector_cuda = MotionDetector(self.config, decode_gpu="cuda")
                         detector = detector_cuda
-                        file_dur = float(task.get("file_duration") or 0.0)
                         task_is_stolen = bool(task.get("is_stolen", False)) or is_stolen
                         detector.device_lease = lambda dur=file_dur, stolen=task_is_stolen: self.work_stealing.lease_device(
                             self.analysis_queue.qsize(),
@@ -1093,58 +1101,34 @@ class StreamingOrchestrator:
                             file_duration=dur,
                             is_stolen=stolen,
                         )
-                        post_fn = self._execute_analysis_task(
-                            task, filepath, file_start_offset, detector, yolo_verifier, "cuda", perf, t0, worker_id=worker_id, **extra_kw
-                        )
                     else:
                         detector = default_detector
-                        file_dur = float(task.get("file_duration") or 0.0)
-                        if file_dur <= 0.0:
+                        eff_dur = file_dur
+                        if eff_dur <= 0.0:
                             row = self.db.get_file_task(filepath)
                             if row and row.get("file_duration"):
-                                file_dur = float(row["file_duration"])
-                        detector.device_lease = lambda dur=file_dur: self.work_stealing.lease_device(
+                                eff_dur = float(row["file_duration"])
+                        detector.device_lease = lambda dur=eff_dur: self.work_stealing.lease_device(
                             self.analysis_queue.qsize(),
                             prescreen_idle=(self.prescreen_queue.empty() and self.analysis_queue.qsize() <= self.work_stealing.watermark_low),
                             file_duration=dur,
                         )
-                        post_fn = self._execute_analysis_task(
-                            task, filepath, file_start_offset, detector, yolo_verifier, "adaptive", perf, t0, worker_id=worker_id, **extra_kw
-                        )
+
+                    post_fn = self._execute_analysis_task(
+                        task, filepath, file_start_offset, detector, yolo_verifier, gpu_label, perf, t0, worker_id=worker_id, **extra_kw
+                    )
 
                     if callable(post_fn):
                         if pending_post_future is not None:
                             pending_post_future.result()
                             pending_post_future = None
 
-                        def _run_post(fn=post_fn, fp=filepath, t_start=t0, q_wait=analysis_queue_wait, g_used=gpu if 'gpu' in locals() else "adaptive"):
+                        def _run_post(fn=post_fn, fp=filepath, t_start=t0, q_wait=analysis_queue_wait, g_used=gpu_label):
                             try:
                                 fn()
                             except Exception as exc:
                                 if not (self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted()):
-                                    if self._is_source_dir_offline([fp]):
-                                        self._stop_for_storage_unavailable(f"analysis {Path(fp).name}", exc)
-                                        return
-                                    logger.exception("Streaming: async post-analysis failed for %s", fp)
-                                    self.db.set_analysis_result(fp, "FAILED", "", error_msg=str(exc))
-                                    self._add_error(f"analysis failed: {Path(fp).name}")
-                                    t_ana_err = time.monotonic()
-                                    perf.add(
-                                        PerfRecord(
-                                            stage="analysis",
-                                            file=Path(fp).name,
-                                            gpu=g_used,
-                                            duration=round(t_ana_err - t_start, 3),
-                                            extra={
-                                                "status": "ERROR",
-                                                "analysis_queue_wait_s": round(q_wait, 3),
-                                            },
-                                            start_time=round(t_start, 3),
-                                            end_time=round(t_ana_err, 3),
-                                            worker=worker_id or "ana",
-                                        )
-                                    )
-                                    self.render_batch_queue.put({"filepath": fp, "status": "FAILED"})
+                                    self._record_analysis_error(fp, exc, t_start, q_wait, g_used, worker_id, perf, async_post=True)
                             finally:
                                 self.analysis_queue.task_done()
 
@@ -1152,12 +1136,7 @@ class StreamingOrchestrator:
                         task_done_deferred = True
 
                 except MediaTerminationUnconfirmed as exc:
-                    self._stop_for_unconfirmed_media(f"analysis {Path(filepath).name}", exc)
-                    try:
-                        self.db.set_analysis_result(filepath, "FAILED", "", error_msg=str(exc))
-                    except Exception:
-                        logger.exception("Cannot persist FAILED after unconfirmed analysis stop: %s", filepath)
-                        self._add_error(f"analysis FAILED persistence failed: {Path(filepath).name}")
+                    self._handle_unconfirmed_stage_stop("analysis", filepath, exc)
                     break
                 except InputStorageUnavailable as exc:
                     self._stop_for_storage_unavailable(f"analysis {Path(filepath).name}", exc)
@@ -1165,29 +1144,9 @@ class StreamingOrchestrator:
                 except Exception as exc:
                     if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
                         continue
-                    if self._is_source_dir_offline([filepath]):
-                        self._stop_for_storage_unavailable(f"analysis {Path(filepath).name}", exc)
+                    self._record_analysis_error(filepath, exc, t0, analysis_queue_wait, gpu_label, worker_id, perf)
+                    if self._storage_unavailable_failure is not None:
                         break
-                    logger.exception("Streaming: analysis failed for %s", filepath)
-                    self.db.set_analysis_result(filepath, "FAILED", "", error_msg=str(exc))
-                    self._add_error(f"analysis failed: {Path(filepath).name}")
-                    t_ana_err = time.monotonic()
-                    perf.add(
-                        PerfRecord(
-                            stage="analysis",
-                            file=Path(filepath).name,
-                            gpu=gpu if 'gpu' in locals() else "adaptive",
-                            duration=round(t_ana_err - t0, 3),
-                            extra={
-                                "status": "ERROR",
-                                "analysis_queue_wait_s": round(analysis_queue_wait, 3),
-                            },
-                            start_time=round(t0, 3),
-                            end_time=round(t_ana_err, 3),
-                            worker=worker_id or "ana",
-                        )
-                    )
-                    self.render_batch_queue.put({"filepath": filepath, "status": "FAILED"})
                 finally:
                     if not task_done_deferred:
                         self.analysis_queue.task_done()
@@ -1212,7 +1171,6 @@ class StreamingOrchestrator:
         render_hw_policy = self.config.get("pipeline", {}).get("render_gpu_policy", "heterogeneous")
         max_qsv_dynamic_s = float(render_cfg.get("max_qsv_dynamic_duration_s", 420.0))
         nv_budget = int(self.config.get("hardware", {}).get("max_nv_concurrency", 2))
-        nv_tail_budget = int(render_cfg.get("nv_tail_concurrency", nv_budget))
 
         # ---- In-Order Sliding Window：按物理录制时间严格保序的批次调度 ----
         # 乱序到达的完成消息（STATIC/ANALYZED/FAILED）经滑动窗口重排：
@@ -1226,33 +1184,13 @@ class StreamingOrchestrator:
         order_index = {filepath: idx for idx, filepath in enumerate(ordered_files)}
         ready_heavy: dict[str, bool] = {}
         dynamic_duration_by_file: dict[str, float] = {}
-        active_states = {"DYNAMIC", "DYNAMIC_AUDIO", "PRESENCE", "NIGHT_STATIONARY", "MICRO_MOTION"}
-
-        def _is_seg_dynamic(s) -> bool:
-            if isinstance(s, dict):
-                return s.get("state") in active_states
-            return getattr(s, "state", "") in active_states or bool(getattr(s, "is_dynamic", False))
 
         for r in all_rows:
             fp = r["filepath"]
-            segs = r.get("segments")
-            if segs:
-                try:
-                    dyn_dur = sum(
-                        float(s.get("end_time", 0.0) - s.get("start_time", 0.0))
-                        if isinstance(s, dict)
-                        else float(s.end_time - s.start_time)
-                        for s in segs
-                        if _is_seg_dynamic(s)
-                    )
-                    dynamic_duration_by_file[fp] = dyn_dur
-                    ready_heavy[fp] = (dyn_dur > 0)
-                except Exception:
-                    dynamic_duration_by_file[fp] = 0.0
-            elif hasattr(self.db, "get_dynamic_duration_for_file") and r.get("prescreen_status") != "STATIC":
-                dyn_dur = float(self.db.get_dynamic_duration_for_file(fp))
+            dyn_dur = _row_dynamic_duration(self.db, r, fp)
+            if dyn_dur is not None:
                 dynamic_duration_by_file[fp] = dyn_dur
-                ready_heavy[fp] = (dyn_dur > 0)
+                ready_heavy[fp] = dyn_dur > 0
             else:
                 dynamic_duration_by_file[fp] = 0.0
                 if r.get("prescreen_status") == "STATIC":
@@ -1287,7 +1225,6 @@ class StreamingOrchestrator:
             if files_to_batch and all(fp in ready_heavy for fp in files_to_batch):
                 return any(ready_heavy[fp] for fp in files_to_batch)
             try:
-                active_states = {"DYNAMIC", "DYNAMIC_AUDIO", "PRESENCE", "NIGHT_STATIONARY", "MICRO_MOTION"}
                 for fp in files_to_batch:
                     if fp in ready_heavy:
                         if ready_heavy[fp]:
@@ -1297,19 +1234,9 @@ class StreamingOrchestrator:
                     if not r:
                         continue
                     if r.get("prescreen_status") == "SUSPICIOUS":
-                        active = 0.0
-                        if hasattr(self.db, "get_dynamic_duration_for_file"):
-                            active = float(self.db.get_dynamic_duration_for_file(fp))
-                        elif r.get("segments"):
-                            active = sum(
-                                float(s.get("end_time", 0.0) - s.get("start_time", 0.0))
-                                if isinstance(s, dict)
-                                else float(s.end_time - s.start_time)
-                                for s in r["segments"]
-                                if _is_seg_dynamic(s)
-                            )
+                        active = _row_dynamic_duration(self.db, r, fp) or 0.0
                         dynamic_duration_by_file[fp] = active
-                        ready_heavy[fp] = (active > 0)
+                        ready_heavy[fp] = active > 0
                         if active > 0:
                             return True
                     ready_heavy[fp] = False
@@ -1317,12 +1244,48 @@ class StreamingOrchestrator:
                 pass
             return False
 
+        def _mark_batch_skipped(b_idx: int) -> None:
+            with self.batch_lock:
+                terminal_batch_ids.add(b_idx)
+            if self.observation:
+                self.observation.batch(b_idx, "skipped")
+
+        def _handle_batch_failure(b_idx: int, files_to_batch: list[str], gpu: str, exc: Exception | None = None) -> None:
+            if exc is not None:
+                logger.exception("Streaming: render batch %d failed on %s", b_idx, gpu)
+            verb = "crashed" if exc is not None else "returned no output"
+            if gpu == "qsv" and render_hw_policy == "heterogeneous":
+                logger.warning("render batch %d %s on qsv; queued for nv retry", b_idx, verb)
+                if self.observation:
+                    self.observation.batch(b_idx, "retry")
+                nv_retry_queue.put((b_idx, files_to_batch))
+                return
+            can_retry = False
+            with self.batch_lock:
+                if gpu == "nv" and batch_retries.get(b_idx, 0) < 1:
+                    batch_retries[b_idx] = batch_retries.get(b_idx, 0) + 1
+                    can_retry = True
+            if can_retry:
+                logger.warning("render batch %d %s on %s; queued for retry (attempt 1/1)", b_idx, verb, gpu)
+                if self.observation:
+                    self.observation.batch(b_idx, "retry")
+                nv_retry_queue.put((b_idx, files_to_batch))
+                return
+            err_msg = (
+                f"render batch {b_idx} failed on {gpu}: {type(exc).__name__}: {exc}"
+                if exc is not None else f"render batch {b_idx} returned no output"
+            )
+            self._add_error(err_msg)
+            with self.batch_lock:
+                terminal_batch_ids.add(b_idx)
+            if self.observation:
+                self.observation.batch(b_idx, "failed")
+
         nv_batch_durations: list[float] = []
         nv_duration_lock = threading.Lock()
 
-        def _render_worker(gpu: str, worker_id: str = "", tail_cpu_decode: bool = False):
+        def _render_worker(gpu: str, worker_id: str = ""):
             nonlocal qsv_workers_alive
-            handoff_to_nv = False
             worker_name = worker_id or gpu
             t_worker_start = time.monotonic()
             busy_time = 0.0
@@ -1344,22 +1307,14 @@ class StreamingOrchestrator:
                         try:
                             item = nv_retry_queue.get_nowait()
                         except queue.Empty:
-                            preferred = audio_preencoder.blocked_batch() if audio_preencoder else None
-                            item = heavy_queue.pop_heaviest(timeout=0.5, preferred_batch=preferred)
+                            item = heavy_queue.pop_heaviest(timeout=0.5)
                         if item is None:
                             try:
                                 item = light_queue.get(timeout=0.5)
                                 if item is not None:
                                     is_light = True
                             except queue.Empty:
-                                with self.batch_lock:
-                                    active_qsv = self._active_qsv_renders
-                                    qsv_alive = qsv_workers_alive
-                                if (all_dispatched_event.is_set() and heavy_queue.empty()
-                                        and light_queue.empty() and nv_retry_queue.empty()
-                                        and active_qsv == 0 and qsv_alive == 0):
-                                    break
-                                continue
+                                pass
                     else:
                         # QSV Worker (Intel UHD 770):
                         # 1. 专职优先消费 light_queue (纯静态抽帧秒级批次)
@@ -1375,23 +1330,18 @@ class StreamingOrchestrator:
                                         active_nv = self._active_nv_renders
                                     q_len = heavy_queue.qsize()
                                     # 收尾硬屏障 (Tail Guard):
-                                    # 当所有素材派发完毕且队列已空，或剩余批次不足以填满 NVENC 编队时，QSV 立即停止偷取并退出，
-                                    # 避免 QSV 在尾盘偷取最后任务，拖累端到端完工时间 (Makespan)
+                                    # 当所有素材派发完毕且队列已空，或剩余批次不足以填满 NVENC 编队时，QSV 立即停止偷取并退出
                                     if all_dispatched_event.is_set() and (heavy_queue.empty() or q_len <= active_nv):
                                         break
 
-                                    # 实时 Makespan 竞价模型 (Cost-Based ETA Bidding):
-                                    # 双路 NVENC 平均耗时 ~42s/批次，预估 NVENC 编队清空当前所有排队批次所需的剩余完工时间 (T_nv_eta)：
                                     with nv_duration_lock:
                                         if nv_batch_durations:
                                             import statistics
-                                            avg_nv_time = statistics.median(nv_batch_durations[-8:])
-                                            avg_nv_time = min(90.0, max(20.0, float(avg_nv_time)))
+                                            avg_nv_time = min(90.0, max(20.0, float(statistics.median(nv_batch_durations[-8:]))))
                                         else:
                                             avg_nv_time = 42.0
                                     t_nv_eta = max(30.0, ((q_len + active_nv) / 2.0) * avg_nv_time)
-                                    # 上游仍有分析或预筛待处理时，QSV 仅消化纯静态轻量批次，把核显全额让渡给上游分析编队；
-                                    # 仅在上游清零后才允许窃取动态批次（或进一步交接给 nv_tail_0）。
+                                    # 上游仍有分析或预筛待处理时，QSV 仅消化纯静态轻量批次，把核显全额让渡给上游分析编队
                                     upstream_busy = (
                                         (not self.upstream_drained.is_set())
                                         and (
@@ -1399,36 +1349,11 @@ class StreamingOrchestrator:
                                             or getattr(self.prescreen_queue, "unfinished_tasks", 0) > 0
                                         )
                                     )
-                                    if all_dispatched_event.is_set():
-                                        # QSV 实测平均压制倍速 ~2x，允许窃取估算耗时可落在 t_nv_eta 内的中轻型尾批，
-                                        # 同时避免卡在 "QSV 拒收但低于 180s 导致 nv_tail_0 也不接力" 的调度死区。
-                                        effective_max_dyn = min(max_qsv_dynamic_s, 180.0, t_nv_eta * 1.4)
-                                    else:
-                                        effective_max_dyn = max_qsv_dynamic_s
+                                    effective_max_dyn = min(max_qsv_dynamic_s, 180.0, t_nv_eta * 1.4) if all_dispatched_event.is_set() else max_qsv_dynamic_s
                                     allowed_dyn_s = effective_max_dyn if t_nv_eta >= 35.0 else min(effective_max_dyn, max(60.0, t_nv_eta * 1.5))
-                                    if upstream_busy:
-                                        item = None
-                                    else:
-                                        item = heavy_queue.steal_lightest(
-                                            max_dynamic_s=allowed_dyn_s,
-                                        )
+                                    item = None if upstream_busy else heavy_queue.steal_lightest(max_dynamic_s=allowed_dyn_s)
                                     if item is None:
                                         if all_dispatched_event.is_set() and (heavy_queue.empty() or q_len <= active_nv):
-                                            break
-                                        lightest = heavy_queue.lightest_dynamic_duration()
-                                        # No more sources can arrive. If even the lightest batch
-                                        # exceeds QSV's effective tail admission, QSV cannot take any
-                                        # remaining work. Reuse this thread on NV within its existing
-                                        # configured lease budget; keep every remaining encoder NV.
-                                        if (all_dispatched_event.is_set()
-                                                and self.upstream_drained.is_set()
-                                                and render_gpus.count("nv") == 2
-                                                and nv_tail_budget >= 3
-                                                and nv_budget >= 2
-                                                and lightest is not None
-                                                and lightest > effective_max_dyn
-                                                and self.work_stealing.has_vram_headroom()):
-                                            handoff_to_nv = True
                                             break
                                         if not heavy_queue.empty():
                                             if upstream_busy:
@@ -1437,9 +1362,8 @@ class StreamingOrchestrator:
                                                 qsv_steal_rejected += 1
                                         time.sleep(0.5)
                                         continue
-                                    else:
-                                        is_stolen = True
-                                        qsv_admission_limit = allowed_dyn_s
+                                    is_stolen = True
+                                    qsv_admission_limit = allowed_dyn_s
                                 else:
                                     item = heavy_queue.pop_heaviest(timeout=0.5)
                             except Exception:
@@ -1460,10 +1384,7 @@ class StreamingOrchestrator:
                     elif is_stolen:
                         qsv_stolen_count += 1
 
-                    if isinstance(item, RenderBatchItem):
-                        b_idx, files_to_batch = item.b_idx, item.files
-                    else:
-                        b_idx, files_to_batch = item
+                    b_idx, files_to_batch = (item.b_idx, item.files) if isinstance(item, RenderBatchItem) else item
                     if self.abort_event.is_set() or FFmpegProcessRegistry.is_interrupted():
                         break
                     if not render_start_t:
@@ -1495,8 +1416,7 @@ class StreamingOrchestrator:
                         # cross-file presence depends on analysis results that may
                         # arrive after this batch.
                         stream_config = dict(self.config)
-                        stream_config["presence"] = dict(self.config.get("presence", {}))
-                        stream_config["presence"]["enabled"] = False
+                        stream_config["presence"] = {**self.config.get("presence", {}), "enabled": False}
                         batch_segs = build_timeline_from_rows(
                             all_rows, self.date, target_files=files_to_batch, config=stream_config,
                             resolve_presence=False,
@@ -1506,48 +1426,25 @@ class StreamingOrchestrator:
                             from src.stages.timeline import TimelineSegment
                             rows_by_path = {r["filepath"]: r for r in all_rows}
 
-                            # 辅助函数：精准判定行记录是否包含活跃动态切片
-                            active_states = {"DYNAMIC", "DYNAMIC_AUDIO", "PRESENCE", "NIGHT_STATIONARY", "MICRO_MOTION"}
                             def _row_has_dynamic(r: dict, fp: str) -> bool:
                                 segs = r.get("segments")
                                 if segs is not None:
-                                    return any(
-                                        (s.get("state") in active_states) if isinstance(s, dict)
-                                        else (getattr(s, "state", "") in active_states or getattr(s, "is_dynamic", False))
-                                        for s in segs
-                                    )
-                                if hasattr(self.db, "has_dynamic_segments_for_file"):
-                                    return self.db.has_dynamic_segments_for_file(fp)
-                                return False
+                                    return any(_is_seg_dynamic(s) for s in segs)
+                                return hasattr(self.db, "has_dynamic_segments_for_file") and self.db.has_dynamic_segments_for_file(fp)
 
-                            # 检查批次文件是否已被宏观折叠（Macro-collapse）或分析确认无需画面输出
-                            is_all_collapsed_or_skipped = True
-                            for filepath in files_to_batch:
-                                row = rows_by_path.get(filepath)
-                                if not row:
-                                    is_all_collapsed_or_skipped = False
-                                    break
-                                ana_status = row.get("analysis_status")
-                                pre_status = row.get("prescreen_status")
-                                if pre_status == "STATIC":
-                                    continue
-                                if ana_status in ("ANALYZED", "COMPLETED"):
-                                    if not _row_has_dynamic(row, filepath):
-                                        continue
-                                is_all_collapsed_or_skipped = False
-                                break
-
+                            is_all_collapsed_or_skipped = all(
+                                (row := rows_by_path.get(fp)) is not None and (
+                                    row.get("prescreen_status") == "STATIC"
+                                    or (row.get("analysis_status") in ("ANALYZED", "COMPLETED") and not _row_has_dynamic(row, fp))
+                                )
+                                for fp in files_to_batch
+                            )
                             if is_all_collapsed_or_skipped:
                                 logger.info(
                                     "render batch %d skipped: static footage collapsed by timeline (%d file(s))",
                                     b_idx, len(files_to_batch),
                                 )
-                                with self.batch_lock:
-                                    terminal_batch_ids.add(b_idx)
-                                if self.observation:
-                                    self.observation.batch(b_idx, "skipped")
-                                if self.dashboard is not None:
-                                    self.dashboard.render_batch_finished(len(files_to_batch))
+                                _mark_batch_skipped(b_idx)
                                 continue
 
                             # 若确实存在未提交分段的异常竞争，采用保守兜底，但绝对禁止盲目将静态段提升为 DYNAMIC
@@ -1558,8 +1455,7 @@ class StreamingOrchestrator:
                                 duration = float(row.get("file_duration") or 0.0)
                                 if duration <= 0:
                                     continue
-                                has_dynamic = _row_has_dynamic(row, filepath)
-                                state = "DYNAMIC" if has_dynamic else "STATIC"
+                                state = "DYNAMIC" if _row_has_dynamic(row, filepath) else "STATIC"
                                 batch_segs.append(TimelineSegment(
                                     filepath=filepath, input_index=fallback_idx,
                                     start_in_file=0.0, end_in_file=duration,
@@ -1572,12 +1468,7 @@ class StreamingOrchestrator:
                                 )
                             else:
                                 logger.warning("render batch %d has no usable timeline or metadata", b_idx)
-                                with self.batch_lock:
-                                    terminal_batch_ids.add(b_idx)
-                                if self.observation:
-                                    self.observation.batch(b_idx, "skipped")
-                                if self.dashboard is not None:
-                                    self.dashboard.render_batch_finished(len(files_to_batch))
+                                _mark_batch_skipped(b_idx)
                                 continue
 
                         # 异构长尾保护：QSV 仅消费中轻量动态任务，若真实切片包含超过门限的 DYNAMIC 动作或超长 4K 活动流则交还 NVENC
@@ -1603,21 +1494,17 @@ class StreamingOrchestrator:
                         # recreate its cache after the renderer has released it.
                         with self._prefetched_lock:
                             self._prefetched_files.difference_update(files_to_batch)
-                        render_kwargs = {"config": self.config}
-                        if tail_cpu_decode:
-                            render_kwargs["cpu_decode"] = True
                         res_path = build_batch_render(
                             batch_segs, b_idx, gpu, fps, width, height,
                             seg_cfg, out_cfg, audio_cfg, self.date, self.cam_index,
-                            all_rows, **render_kwargs,
+                            all_rows, config=self.config,
                         )
                         r_dur = round(time.monotonic() - t_r0, 3)
                         busy_time += r_dur
                         batches_count += 1
                         batch_dyn = sum(s.duration for s in batch_segs if s.state in ("DYNAMIC", "DYNAMIC_AUDIO"))
                         dynamic_sec_total += batch_dyn
-                        backend_label = "cpu_nvenc" if tail_cpu_decode and gpu == "nv" else gpu
-                        logger.info("render batch %d finished on %s in %.3fs (output=%s)", b_idx, backend_label, r_dur, bool(res_path),
+                        logger.info("render batch %d finished on %s in %.3fs (output=%s)", b_idx, gpu, r_dur, bool(res_path),
                                     extra={"event": "batch_attempt_finished", "duration_s": r_dur,
                                            "status": "ready" if res_path else "no_output"})
                         if res_path:
@@ -1627,8 +1514,6 @@ class StreamingOrchestrator:
                             with self.batch_lock:
                                 self.batch_paths.append((b_idx, Path(res_path)))
                                 self.rendered_batch_by_file.update((seg.filepath, b_idx) for seg in batch_segs)
-                            if audio_preencoder is not None:
-                                audio_preencoder.submit(b_idx, Path(res_path))
                             get_perf().add(
                                 PerfRecord(
                                     stage="render",
@@ -1645,7 +1530,6 @@ class StreamingOrchestrator:
                                         "source_duration_s": round(sum(float(r.get("file_duration") or 0) for r in all_rows), 2),
                                         "is_stolen": is_stolen,
                                         "is_light": is_light,
-                                        "cpu_decode": bool(tail_cpu_decode and gpu == "nv"),
                                         "render_queue_wait_s": round(render_queue_wait, 3),
                                     },
                                     start_time=round(t_r0, 3),
@@ -1656,12 +1540,9 @@ class StreamingOrchestrator:
                             if self.observation:
                                 self.observation.batch(b_idx, "ready")
                             if self.dashboard is not None:
-                                self.dashboard.render_batch_finished(len(files_to_batch))
-                                # 精准渲染阶段自身计时与剩余预估
                                 t_start = render_start_t[0] if render_start_t else t_r0
-                                el_sec = max(0.1, time.monotonic() - t_start)
                                 n_done = self.dashboard.render_done + 1
-                                avg_s = el_sec / max(1, n_done)
+                                avg_s = max(0.1, time.monotonic() - t_start) / max(1, n_done)
                                 self.dashboard.update_render(
                                     completed=n_done,
                                     speed_str=f"上批 {r_dur:.1f}s │ 均速 {avg_s:.1f}s/批",
@@ -1673,40 +1554,7 @@ class StreamingOrchestrator:
                             if self._is_source_dir_offline(files_to_batch):
                                 self._stop_for_storage_unavailable(f"render batch {b_idx}", InputStorageUnavailable("source directory offline"))
                                 break
-                            # Return QSV failures to an NV-only queue so retry
-                            # scheduling and telemetry remain owned by NV.
-                            if gpu == "qsv" and render_hw_policy == "heterogeneous":
-                                logger.warning(
-                                    "render batch %d returned no output on qsv; queued for nv retry",
-                                    b_idx,
-                                )
-                                if self.observation:
-                                    self.observation.batch(b_idx, "retry")
-                                nv_retry_queue.put((b_idx, files_to_batch))
-                                continue
-
-                            can_retry = False
-                            with self.batch_lock:
-                                if gpu == "nv" and batch_retries.get(b_idx, 0) < 1:
-                                    batch_retries[b_idx] = batch_retries.get(b_idx, 0) + 1
-                                    can_retry = True
-                            if can_retry:
-                                logger.warning(
-                                    "render batch %d returned no output on %s; queued for retry (attempt 1/1)",
-                                    b_idx, gpu,
-                                )
-                                if self.observation:
-                                    self.observation.batch(b_idx, "retry")
-                                nv_retry_queue.put((b_idx, files_to_batch))
-                                continue
-
-                            self._add_error(f"render batch {b_idx} returned no output")
-                            with self.batch_lock:
-                                terminal_batch_ids.add(b_idx)
-                            if self.observation:
-                                self.observation.batch(b_idx, "failed")
-                            if self.dashboard is not None:
-                                self.dashboard.render_batch_finished(len(files_to_batch))
+                            _handle_batch_failure(b_idx, files_to_batch, gpu)
                     except AnalysisInputChanged as exc:
                         self.db.reset_source_analysis(exc.filepath)
                         self._add_error(f"render batch {b_idx}: {exc}")
@@ -1736,39 +1584,7 @@ class StreamingOrchestrator:
                         if self._is_source_dir_offline(files_to_batch):
                             self._stop_for_storage_unavailable(f"render batch {b_idx}", exc)
                             break
-                        logger.exception("Streaming: render batch %d failed on %s", b_idx, gpu)
-                        if gpu == "qsv" and render_hw_policy == "heterogeneous":
-                            logger.warning(
-                                "render batch %d crashed on qsv; queued for nv retry",
-                                b_idx,
-                            )
-                            if self.observation:
-                                self.observation.batch(b_idx, "retry")
-                            nv_retry_queue.put((b_idx, files_to_batch))
-                            continue
-
-                        can_retry = False
-                        with self.batch_lock:
-                            if gpu == "nv" and batch_retries.get(b_idx, 0) < 1:
-                                batch_retries[b_idx] = batch_retries.get(b_idx, 0) + 1
-                                can_retry = True
-                        if can_retry:
-                            logger.warning(
-                                "render batch %d crashed on %s; queued for retry (attempt 1/1)",
-                                b_idx, gpu,
-                            )
-                            if self.observation:
-                                self.observation.batch(b_idx, "retry")
-                            nv_retry_queue.put((b_idx, files_to_batch))
-                            continue
-
-                        self._add_error(f"render batch {b_idx} failed on {gpu}: {type(exc).__name__}: {exc}")
-                        with self.batch_lock:
-                            terminal_batch_ids.add(b_idx)
-                        if self.observation:
-                            self.observation.batch(b_idx, "failed")
-                        if self.dashboard is not None:
-                            self.dashboard.render_batch_finished(len(files_to_batch))
+                        _handle_batch_failure(b_idx, files_to_batch, gpu, exc=exc)
                     finally:
                         current_batch.reset(batch_token)
                         if gpu == "nv":
@@ -1798,37 +1614,7 @@ class StreamingOrchestrator:
                         "qsv_stolen_batches": qsv_stolen_count,
                         "qsv_steal_rejected": qsv_steal_rejected,
                         "qsv_upstream_yields": qsv_upstream_yields,
-                        "handoff_to_nv": handoff_to_nv,
                     }
-            if handoff_to_nv and not self.abort_event.is_set():
-                from src.hardware.scheduler import nv_tail_capacity
-                # The shared NV budget is unchanged until all recognition work
-                # has completed. Revocation must not free an unconfirmed reader.
-                capacity = nv_tail_capacity() if nv_budget == 2 else nullcontext(True)
-                with capacity as admitted:
-                    if admitted and not self.abort_event.is_set():
-                        tail_cpu_decode = (
-                            render_hw_policy == "heterogeneous"
-                            and bool(render_cfg.get("nv_tail_use_cpu_decode", True))
-                        )
-                        logger.info(
-                            "QSV worker %s finished its eligible queue; reusing thread as nv_tail_0 (upstream drained, cpu_decode=%s)",
-                            worker_name, tail_cpu_decode,
-                        )
-                        _render_worker("nv", "nv_tail_0", tail_cpu_decode=tail_cpu_decode)
-                    else:
-                        with self.batch_lock:
-                            self.render_worker_stats[worker_name]["handoff_to_nv"] = False
-
-        audio_preencoder = None
-        if immediate_file_batches and len(ordered_files) >= 2:
-            from src.stages.renderer import StreamingAudioConcatEncoder
-            from src.core.utils import runtime_temp_dir
-            audio_preencoder = StreamingAudioConcatEncoder(
-                runtime_temp_dir() / f".concat_audio_{self.date}_cam{self.cam_index}_{id(self)}.m4a",
-                audio_cfg=audio_cfg,
-            )
-            audio_preencoder.start()
 
         # 启动渲染编队：异构模式下采用 2 NVENC + 1 QSV 三路并行
         render_threads = []
@@ -1893,7 +1679,6 @@ class StreamingOrchestrator:
                 light_queue.put((b_idx, files))
             dispatched_batch_ids.append(b_idx)
             if self.dashboard is not None:
-                self.dashboard.render_batch_dispatched(len(files))
                 self.dashboard.update_render(
                     completed=self.dashboard.render_done,
                     total=self.dashboard.render_total + 1,
@@ -1923,18 +1708,16 @@ class StreamingOrchestrator:
                     # immutable chronological ordinal is the batch id, so a
                     # later-ready file can render immediately while final
                     # concat remains deterministic after sorting by id.
-                    if status not in ("FAILED", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT") and filepath not in dispatched_files:
+                    if status not in _SKIP_OR_FAIL_STATUSES and filepath not in dispatched_files:
                         _enqueue_batch(order_index[filepath], [filepath])
                         dispatched_files.add(filepath)
-                    elif status in ("FAILED", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT") and audio_preencoder is not None:
-                        audio_preencoder.mark_skipped(order_index[filepath])
                 elif filepath in ordered_set:
                     ready_status[filepath] = status
-                elif status not in ("FAILED", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT"):
+                elif status not in _SKIP_OR_FAIL_STATUSES:
                     pending_files.append(filepath)
                 while head < len(ordered_files) and ordered_files[head] in ready_status:
                     fp_head = ordered_files[head]
-                    if ready_status[fp_head] not in ("FAILED", "SKIPPED_EMPTY", "SKIPPED_EXCLUDED", "SKIPPED_CORRUPT"):
+                    if ready_status[fp_head] not in _SKIP_OR_FAIL_STATUSES:
                         pending_files.append(fp_head)
                     head += 1
                 while len(pending_files) >= self.batch_max_files:
@@ -1971,31 +1754,11 @@ class StreamingOrchestrator:
             missing = [bi for bi in dispatched_batch_ids if bi not in accounted]
             if self.abort_event.is_set():
                 logger.info("Rendering cancelled: %d completed batches retained for resume", len(produced_ids))
-                if audio_preencoder is not None:
-                    audio_preencoder.abort()
             elif missing:
                 self._add_error(f"render batches silently dropped: {missing}")
                 logger.error("render reconciliation failed: dispatched=%s produced=%s missing=%s",
                              dispatched_batch_ids, sorted(produced_ids), missing)
-                if audio_preencoder is not None:
-                    audio_preencoder.abort()
-            elif audio_preencoder is not None:
-                with self.error_lock:
-                    has_errors = bool(self.errors)
-                if has_errors:
-                    audio_preencoder.abort()
-                else:
-                    with self.batch_lock:
-                        ordered_batches = sorted(self.batch_paths, key=lambda item: item[0])
-                    pre_res = audio_preencoder.finish(ordered_batches)
-                    if pre_res is not None:
-                        self.preencoded_audio_path, self.preencoded_audio_durations = pre_res
         finally:
-            if audio_preencoder is not None and self.preencoded_audio_path is None:
-                try:
-                    audio_preencoder.abort()
-                except MediaTerminationUnconfirmed as exc:
-                    self._stop_for_unconfirmed_media("streaming audio pre-encoder", exc)
             self.render_finished_event.set()
 
 
@@ -2096,19 +1859,6 @@ class StreamingOrchestrator:
             w_id = f"ana_{i}"
             t = threading.Thread(target=self._guard_worker, args=(self._analysis_worker, analysis_device, w_id), daemon=True)
             threads.append(t)
-
-        det_cfg = self.config.get("detection", {})
-        cpu_analysis_workers = int(det_cfg.get("cpu_analysis_workers", 0))
-        cpu_max_dur_s = float(det_cfg.get("cpu_analysis_max_duration_s", 600.0))
-        if not software_pipeline and cpu_analysis_workers > 0 and analysis_max_workers > 0:
-            for j in range(cpu_analysis_workers):
-                w_id = f"ana_cpu_{j}"
-                t = threading.Thread(
-                    target=self._guard_worker,
-                    args=(self._analysis_worker, "cpu", w_id, cpu_max_dur_s),
-                    daemon=True,
-                )
-                threads.append(t)
 
         if self.render_enabled:
             t_rm = threading.Thread(target=self._guard_worker, args=(self._render_manager,), daemon=True)
@@ -2353,12 +2103,7 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
             "duration_verified": row.get("duration_verified"),
             "prescreen_status": row.get("prescreen_status"),
             "analysis_status": row.get("analysis_status"),
-            "segments": [
-                (float(s["start_time"]), float(s["end_time"]), str(s["state"]))
-                if isinstance(s, dict)
-                else (float(s.start_time), float(s.end_time), str(s.state))
-                for s in row.get("segments", [])
-            ],
+            "segments": _serialize_row_segments(row),
         }
         for row in all_tasks
     ]
@@ -2419,12 +2164,7 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
                 "file_duration": r.get("file_duration"),
                 "prescreen_status": r.get("prescreen_status"),
                 "analysis_status": r.get("analysis_status"),
-                "segments": [
-                    (float(s["start_time"]), float(s["end_time"]), str(s["state"]))
-                    if isinstance(s, dict)
-                    else (float(s.start_time), float(s.end_time), str(s.state))
-                    for s in r.get("segments", [])
-                ],
+                "segments": _serialize_row_segments(r),
             }
             for r in rows
         ]
@@ -2437,6 +2177,17 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
         cam_name=cam_display,
         batch_progress=batch_progress,
     )
+
+    def dump_run_perf(status: str, elapsed: float | None = None, *, headline=None, **extra_ctx):
+        kwargs = {
+            "worker_stats": getattr(orchestrator, "render_worker_stats", {}),
+            "run_context": {**run_context, "status": status, **extra_ctx},
+        }
+        if headline is not None:
+            kwargs["headline"] = headline
+        _dump_perf(get_perf(), monitor, date, cam_index,
+                   time.monotonic() - t_start if elapsed is None else elapsed, **kwargs)
+
     def fail(message, reason="PIPELINE_FAILED"):
         observation.reason = reason
         logger.error("Pipeline %s cam%d failed: %s", date, cam_index, message,
@@ -2446,9 +2197,7 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
                 db.set_render_status(date, cam_index, "FAILED", error_msg=message)
             except Exception:
                 logger.exception("Could not persist failed delivery status")
-        _dump_perf(get_perf(), monitor, date, cam_index, time.monotonic() - t_start,
-                   worker_stats=getattr(orchestrator, "render_worker_stats", {}),
-                   run_context={**run_context, "status": "failed", "error": message, "reason": reason})
+        dump_run_perf("failed", error=message, reason=reason)
         return False
 
     def record_media_failure(context, error):
@@ -2461,9 +2210,7 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
         with monitor.stage(f"pipeline_{date}_cam{cam_index}"):
             batch_paths = orchestrator.run()
     except (KeyboardInterrupt, SystemExit):
-        _dump_perf(get_perf(), monitor, date, cam_index, time.monotonic() - t_start,
-                   worker_stats=orchestrator.render_worker_stats,
-                   run_context={**run_context, "status": "cancelled"})
+        dump_run_perf("cancelled")
         raise
     except MediaTerminationUnconfirmed as exc:
         record_media_failure("streaming", exc)
@@ -2497,9 +2244,7 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
     if skip_render:
         if run_errors or incomplete:
             return fail("; ".join(run_errors[:3]) or f"{len(incomplete)} source tasks incomplete")
-        _dump_perf(get_perf(), monitor, date, cam_index, time.monotonic() - t_start,
-                   worker_stats=getattr(orchestrator, "render_worker_stats", {}),
-                   run_context={**run_context, "status": "analysis_completed"})
+        dump_run_perf("analysis_completed")
         return True
     if not batch_paths:
         return fail("; ".join(run_errors[:3]) or "no render batches produced")
@@ -2534,12 +2279,6 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
         )
 
     candidate = output_path.with_name(output_path.stem + ".pending.mp4")
-    pre_audio = getattr(orchestrator, "preencoded_audio_path", None)
-    pre_durations = getattr(orchestrator, "preencoded_audio_durations", None)
-    if not isinstance(pre_audio, Path):
-        pre_audio = None
-    if not isinstance(pre_durations, list) or len(pre_durations) != len(batch_paths):
-        pre_durations = None
     concat_t0 = time.monotonic()
     concat_timings = {}
     ok = False
@@ -2548,23 +2287,18 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
             observation.set_phase("最终拼接中")
             with monitor.stage(f"final_concat_{date}_cam{cam_index}"):
                 db.set_render_status(date, cam_index, "RENDERING")
-                concat_kwargs = {
-                    "faststart": True,
-                    "timings": concat_timings,
-                    "audio_cfg": config.get("output", {}).get("audio", {}),
-                }
-                if pre_audio is not None:
-                    concat_kwargs["preencoded_audio"] = pre_audio
-                    concat_kwargs["output_fps"] = out_cfg.get("fps", 20)
-                if pre_durations is not None:
-                    concat_kwargs["durations"] = pre_durations
-                ok = concat_output_files(batch_paths, candidate, **concat_kwargs)
+                ok = concat_output_files(
+                    batch_paths,
+                    candidate,
+                    faststart=True,
+                    timings=concat_timings,
+                    audio_cfg=config.get("output", {}).get("audio", {}),
+                    output_fps=out_cfg.get("fps", 20),
+                )
         except (KeyboardInterrupt, SystemExit):
             concat_timings["status"] = "cancelled"
             raise
         finally:
-            if pre_audio is not None:
-                pre_audio.unlink(missing_ok=True)
             t_concat_done = time.monotonic()
             get_perf().add(PerfRecord(
                 stage="final_concat", file=output_path.name, gpu="cpu",
@@ -2576,9 +2310,7 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
             ))
     except (KeyboardInterrupt, SystemExit):
         cleanup_delivery_candidate(candidate)
-        _dump_perf(get_perf(), monitor, date, cam_index, time.monotonic() - t_start,
-                   worker_stats=getattr(orchestrator, "render_worker_stats", {}),
-                   run_context={**run_context, "status": "cancelled"})
+        dump_run_perf("cancelled")
         raise
     except MediaTerminationUnconfirmed as exc:
         record_media_failure("finalize render output", exc)
@@ -2648,9 +2380,7 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
             db.set_render_status(date, cam_index, "PENDING", error_msg="delivery commit cancelled")
         except Exception:
             logger.exception("Could not persist cancelled delivery status")
-        _dump_perf(get_perf(), monitor, date, cam_index, time.monotonic() - t_start,
-                   worker_stats=getattr(orchestrator, "render_worker_stats", {}),
-                   run_context={**run_context, "status": "cancelled"})
+        dump_run_perf("cancelled")
         raise
     except MediaTerminationUnconfirmed as exc:
         retain_candidate = True
@@ -2681,10 +2411,12 @@ def _execute_date_cam(db, date, cam_index, skip_render, dashboard_enabled, confi
     )
     logger.info("Pipeline %s cam%d finished in %.1fs", date, cam_index, elapsed_wall)
 
-    _dump_perf(get_perf(), monitor, date, cam_index, elapsed_wall,
-               headline=_build_headline(output_path, total_input_dur, elapsed_wall,
-                                        output_duration_s=media_metrics.get("duration_s")),
-               worker_stats=getattr(orchestrator, "render_worker_stats", {}), run_context={**run_context, "status": "completed"})
+    dump_run_perf(
+        "completed",
+        elapsed_wall,
+        headline=_build_headline(output_path, total_input_dur, elapsed_wall,
+                                 output_duration_s=media_metrics.get("duration_s")),
+    )
 
     # 自动回收本地预暂存文件，释放磁盘存储空间
     from src.core.utils import cleanup_staging_files
@@ -2912,14 +2644,7 @@ def run_pipeline(skip_render: bool = False, input_dir: list[str] | None = None, 
             show_batch_banner_for_single=True,
             print_summary_table=True,
         )
-        return {
-            "total": outcome["total"],
-            "ok": outcome["ok"],
-            "failed": outcome["failed"],
-            "skipped": outcome["skipped"],
-            "remaining": outcome["remaining"],
-            "stopped_reason": outcome["stopped_reason"],
-        }
+        return {k: outcome[k] for k in ("total", "ok", "failed", "skipped", "remaining", "stopped_reason")}
     finally:
         monitor.shutdown()
         db.close()

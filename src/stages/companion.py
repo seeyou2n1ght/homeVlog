@@ -50,7 +50,7 @@ def unavailable_source_ranges(rows: list[dict]) -> list[dict]:
 
 
 @contextmanager
-def promote_vlog_assets(candidate: Path, output: Path, config: dict, *, keep_previous=False, fingerprint=None, context=None):
+def promote_vlog_assets(candidate: Path, output: Path, config: dict, *, fingerprint=None, context=None):
     """Keep the previous delivery until the caller commits its manifest/status.
 
     Filesystem replacement is atomic per file. Ordinary failures and cancellation
@@ -70,8 +70,7 @@ def promote_vlog_assets(candidate: Path, output: Path, config: dict, *, keep_pre
     backup_dir = preparing.with_name(preparing.name.replace(".delivery_preparing_", ".delivery_backup_", 1))
     from src.stages.delivery_recovery import prepare_transaction, commit_transaction
     try:
-        journal = prepare_transaction(preparing, output, sources, targets,
-            fingerprint=fingerprint, context=context, keep_previous=keep_previous)
+        journal = prepare_transaction(preparing, output, sources, targets, fingerprint=fingerprint, context=context)
         (preparing / "recovery.json").write_text(json.dumps(
             {str(index): str(target.resolve()) for index, target in enumerate(targets)}, indent=2
         ), encoding="utf-8")
@@ -113,18 +112,6 @@ def promote_vlog_assets(candidate: Path, output: Path, config: dict, *, keep_pre
             shutil.rmtree(backup_dir)
         raise
     else:
-        if keep_previous and backups:
-            # Only successfully committed review deliveries become selectable history.
-            # Ordinary rollback still restores the old bundle and removes its backup.
-            try:
-                marker = backup_dir / "review_history.json"
-                temporary = marker.with_suffix(".tmp")
-                temporary.write_text(json.dumps({"version": 1, "output": str(output.resolve()),
-                    "committed_at": time.time(), "assets": {target.name: backup.name for backup, target in backups}}, indent=2), encoding="utf-8")
-                temporary.replace(marker)
-            except OSError:
-                logger.exception("Review delivery committed; history index unavailable, previous assets retained at %s", backup_dir)
-            return
         try:
             shutil.rmtree(backup_dir)
         except OSError:

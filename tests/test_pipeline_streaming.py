@@ -1556,8 +1556,7 @@ def test_metadata_only_delivery_transaction_preserves_other_assets(delivery_work
     backup = w.output.parent / '.delivery_backup_metadata_only'
     backup.mkdir()
     journal = prepare_transaction(backup, w.output, [(candidate, metadata)], targets,
-                                  context={'role': 'pipeline', 'date': '20260901', 'cam_index': 0},
-                                  keep_previous=False)
+                                  context={'role': 'pipeline', 'date': '20260901', 'cam_index': 0})
     if phase != 'prepared':
         metadata.replace(backup / '1')
     if phase in ('promoted', 'committed'):
@@ -1674,23 +1673,6 @@ def test_real_av_package_restores_after_process_death(delivery_workspace,interru
     import av
     with av.open(str(w.output)) as video:
         assert video.streams.audio and sum(1 for frame in video.decode(video=0))==20
-
-
-def test_committed_review_history_finalizes_after_process_death(delivery_workspace,interrupted_delivery_owner):
-    from src.stages.delivery_recovery import recover_output
-    import json
-    w=delivery_workspace
-    candidate=w.output.with_name(w.output.stem+'.pending.mp4')
-    candidate.write_bytes(b'candidate video');candidate.with_suffix('.meta.json').write_text('{}')
-    interrupted_delivery_owner(candidate,w.output,w.db.db_path,'committed',keep_previous=True)
-    backup=next(w.output.parent.glob('.delivery_backup_*'))
-    assert not (backup/'review_history.json').exists()
-    assert recover_output(w.output)==1
-    history=json.loads((backup/'review_history.json').read_text())
-    for path,content in w.original.items():
-        assert (backup/history['assets'][path.name]).read_bytes()==content
-    assert w.output.read_bytes()==b'candidate video' and w.db.is_render_completed('20260901',0)
-    assert recover_output(w.output)==0
 
 
 def test_changed_previous_asset_blocks_recovery_before_writes(delivery_workspace,interrupted_delivery_owner):
@@ -1816,20 +1798,6 @@ def test_real_software_delivery_commits_media_subtitles_and_manifest(tmp_path, m
         db.close()
 
 
-
-def test_review_history_is_published_only_after_success(delivery_workspace):
-    from src.stages.companion import promote_vlog_assets
-    w = delivery_workspace
-    candidate = w.output.with_name(w.output.stem + ".pending.mp4")
-    candidate.write_bytes(b"new media")
-    candidate.with_suffix(".meta.json").write_text("{}")
-    with pytest.raises(RuntimeError, match="commit rejected"):
-        with promote_vlog_assets(candidate,w.output,w.config,keep_previous=True):
-            raise RuntimeError("commit rejected")
-    assert not list(w.output.parent.glob(".delivery_backup_*/review_history.json"))
-    assert all(path.read_bytes() == content for path,content in w.original.items())
-
-
 @pytest.fixture
 def pending_pipeline_reader(monkeypatch, request):
     """An actual old Windows owner holds one of two local I/O slots."""
@@ -1837,7 +1805,7 @@ def pending_pipeline_reader(monkeypatch, request):
     import os
     import subprocess
     import sys
-    from src.hardware.ffmpeg import reader_process_state
+    from tests.helpers import reader_process_state
     from src.hardware import scheduler
     from src.hardware.ffmpeg import FFmpegProcessRegistry as registry
     if os.name != 'nt':
@@ -2334,206 +2302,6 @@ def test_upstream_barrier_waits_for_inflight_analysis(tmp_path, monkeypatch, can
         db.close()
 
 
-@pytest.mark.parametrize("mode", ["handoff", "budget", "eligible", "undispatched", "upstream", "last", "cancel", "failure", "pressure", "unknown", "recovery", "scoped"])
-def test_qsv_tail_thread_reuses_nv_budget_without_changing_encoder(tmp_path, monkeypatch, mode):
-    import src.pipeline as pipeline
-    from src.hardware import scheduler
-    from src.hardware.scheduler import DualEndedBatchQueue
-    db = VlogDatabase(tmp_path / "tail_handoff.db")
-    cfg = {
-        "pipeline": {"render_start_delay": 0, "render_gpu_policy": "heterogeneous"},
-        "hardware": {"max_nv_concurrency": 2 if mode in ("budget", "scoped") else 3},
-        "render": {"batch_max_files": 1, "max_concurrency": 3, "local_staging_enabled": False},
-    }
-    if mode == "scoped":
-        cfg["render"]["nv_tail_concurrency"] = 3
-    monkeypatch.setattr(scheduler, "load_config", lambda: cfg)
-    scheduler.reset_semaphores()
-    nv_hardware = scheduler.get_nvenc_semaphore()
-    count = 3 if mode == "last" else 6
-    for index in range(count):
-        source = f"tail{index}.mp4"
-        db.add_file_task(source, 0, "20260901", f"20260901000{index}00", f"20260901000{index+1}00", 60)
-        db.set_prescreen_result(source, "STATIC")
-    orch = StreamingOrchestrator(db, "20260901", 0, cfg, dashboard_enabled=False)
-    if mode != "upstream":
-        orch.upstream_drained.set()
-    probes = []
-
-    def vram_probe():
-        probes.append(True)
-        if mode in ("pressure", "unknown"):
-            release.set()
-            return None if mode == "unknown" else orch.work_stealing.vram_watermark_mb
-        if mode == "recovery" and len(probes) == 1:
-            assert "nv_tail_0" not in orch.render_worker_stats
-            return orch.work_stealing.vram_watermark_mb
-        return 0
-
-    orch.work_stealing.set_vram_probe_fn(vram_probe)
-    for index in range(count):
-        orch.render_batch_queue.put({"filepath": f"tail{index}.mp4", "status": "ANALYZED",
-            "dynamic_duration": 100 if mode == "eligible" else 500 if mode == "undispatched" else 300,
-            "is_heavy": True})
-    if mode != "undispatched":
-        orch.stop_event.set()
-    dispatched, nv_pair, release, early_checked = (threading.Event() for _ in range(4))
-    original_queue = queue.Queue
-    lock = threading.Lock()
-    calls, running, peak, failed = [], 0, 0, []
-
-    class HeavyQueue(DualEndedBatchQueue):
-        def notify_all(self):
-            dispatched.set()
-            return super().notify_all()
-
-        def pop_heaviest(self, *args, **kwargs):
-            if mode != "undispatched":
-                assert dispatched.wait(5)
-            return super().pop_heaviest(*args, **kwargs)
-
-        def lightest_dynamic_duration(self):
-            if mode in ("budget", "upstream"):
-                release.set()
-            if mode == "undispatched" and not dispatched.is_set():
-                early_checked.set()
-            return super().lightest_dynamic_duration()
-
-    class LightQueue(original_queue):
-        def get_nowait(self):
-            assert nv_pair.wait(5)
-            raise queue.Empty
-
-    queue_count = 0
-
-    def make_queue(*args, **kwargs):
-        nonlocal queue_count
-        queue_count += 1
-        return (LightQueue if queue_count == 1 else original_queue)(*args, **kwargs)
-
-    def render(_segments, batch, gpu, *_args, **_kwargs):
-        nonlocal running, peak
-        if gpu == "nv":
-            assert nv_hardware.acquire(timeout=5)
-        with lock:
-            calls.append((gpu, batch))
-            if gpu == "nv":
-                running += 1
-                peak = max(peak, running)
-                if running >= 2:
-                    nv_pair.set()
-                if running == 3:
-                    if mode == "failure" and not failed:
-                        failed.append(batch)
-                    if mode == "cancel":
-                        orch.abort_event.set()
-                    release.set()
-            else:
-                release.set()
-        try:
-            assert release.wait(5), "QSV neither handed off nor made its eligibility decision"
-            if batch in failed:
-                return None
-            return str(tmp_path / f"batch{batch}.mp4")
-        finally:
-            if gpu == "nv":
-                with lock:
-                    running -= 1
-                nv_hardware.release()
-
-    monkeypatch.setattr(pipeline, "DualEndedBatchQueue", HeavyQueue)
-    monkeypatch.setattr(pipeline.queue, "Queue", make_queue)
-    monkeypatch.setattr(pipeline, "build_batch_render", render)
-    original_guard = orch._guard_worker
-
-    def guard(worker, *args):
-        try:
-            return original_guard(worker, *args)
-        finally:
-            if args and args[0] == "qsv":
-                release.set()
-
-    monkeypatch.setattr(orch, "_guard_worker", guard)
-    thread = threading.Thread(target=orch._render_manager, daemon=True)
-    try:
-        thread.start()
-        if mode == "undispatched":
-            assert early_checked.wait(5)
-            assert peak == 2 and "nv_tail_0" not in orch.render_worker_stats
-            orch.stop_event.set()
-        thread.join(10)
-        assert not thread.is_alive()
-        permits = int(cfg["hardware"]["max_nv_concurrency"])
-        assert all(nv_hardware.acquire(blocking=False) for _ in range(permits))
-        assert not nv_hardware.acquire(blocking=False)
-        nv_hardware.release(permits)
-        assert orch._active_nv_renders == orch._active_qsv_renders == 0
-        handoff = mode in ("handoff", "undispatched", "cancel", "failure", "recovery", "scoped")
-        assert orch.render_worker_stats["qsv_0"]["handoff_to_nv"] is handoff
-        assert ("nv_tail_0" in orch.render_worker_stats) is handoff
-        assert peak == (3 if handoff else 2)
-        if mode == "eligible":
-            assert any(gpu == "qsv" for gpu, _ in calls)
-        else:
-            assert all(gpu == "nv" for gpu, _ in calls)
-        if mode == "failure":
-            assert len(failed) == 1
-            assert sum(batch == failed[0] for _, batch in calls) == 2
-            assert any(f"render batch {failed[0]} returned no output" in error for error in orch.errors)
-        elif mode != "cancel":
-            assert sorted(batch for batch, _ in orch.batch_paths) == list(range(count))
-            assert not orch.errors
-    finally:
-        orch.abort_event.set()
-        orch.stop_event.set()
-        release.set()
-        nv_pair.set()
-        dispatched.set()
-        thread.join(5)
-        db.close()
-
-
-def test_cpu_analysis_worker_keeps_gpu_yolo_and_filters_short_files(tmp_path, monkeypatch):
-    import src.pipeline as pipeline
-    from src.pipeline import StreamingOrchestrator
-
-    db = VlogDatabase(tmp_path / "cpu_ana.db")
-    cfg = {
-        "pipeline": {"render_gpu_policy": "heterogeneous"},
-        "yolo": {"enabled": True, "streaming_verify": True, "device": "cuda:0"},
-        "detection": {"cpu_analysis_workers": 1, "cpu_analysis_max_duration_s": 600.0},
-    }
-    db.add_file_task("short.mp4", 0, "20260326", "20260326060000", "20260326060500", 300.0)
-    db.add_file_task("heavy.mp4", 0, "20260326", "20260326010000", "20260326020500", 3900.0)
-    orch = StreamingOrchestrator(db, "20260326", 0, cfg, dashboard_enabled=False, render_enabled=False)
-
-    yolo_devices = []
-    executed = []
-
-    class FakeYolo:
-        def __init__(self, _cfg, device=None):
-            yolo_devices.append(device)
-
-    monkeypatch.setattr("src.algorithms.yolo_verifier.YoloVerifier", FakeYolo)
-    monkeypatch.setattr(
-        orch,
-        "_execute_analysis_task",
-        lambda task, filepath, _off, detector, _yolo, gpu, _perf, _t0, **_kw: executed.append((filepath, detector.decode_gpu, gpu)),
-    )
-
-    orch.analysis_queue.put({"filepath": "heavy.mp4", "file_duration": 3900.0, "file_start_time": "20260326010000"})
-    orch.analysis_queue.put({"filepath": "short.mp4", "file_duration": 300.0, "file_start_time": "20260326060000"})
-    orch._analysis_warmup_event.set()
-    # prescreen_queue is already drained (unfinished_tasks == 0)
-    orch._analysis_worker(fixed_gpu="cpu", worker_id="ana_cpu_0", cpu_max_duration_s=600.0)
-
-    assert yolo_devices == [None]  # GPU default from config, NOT device="cpu"
-    assert executed == [("short.mp4", "cpu", "cpu")]
-    assert orch.analysis_queue.qsize() == 1
-    assert orch.analysis_queue.get(block=False)["filepath"] == "heavy.mp4"
-    db.close()
-
-
 def test_qsv_steal_guard_while_upstream_busy(tmp_path, monkeypatch):
     import threading
     import src.pipeline as pipeline
@@ -2544,7 +2312,7 @@ def test_qsv_steal_guard_while_upstream_busy(tmp_path, monkeypatch):
     cfg = {
         "pipeline": {"render_start_delay": 0, "render_gpu_policy": "heterogeneous"},
         "hardware": {"max_nv_concurrency": 2},
-        "render": {"batch_max_files": 1, "max_concurrency": 3, "nv_tail_use_cpu_decode": True, "local_staging_enabled": False},
+        "render": {"batch_max_files": 1, "max_concurrency": 3, "local_staging_enabled": False},
     }
     monkeypatch.setattr(scheduler, "load_config", lambda: cfg)
     scheduler.reset_semaphores()
@@ -2565,13 +2333,11 @@ def test_qsv_steal_guard_while_upstream_busy(tmp_path, monkeypatch):
     orch.render_batch_queue.put({"filepath": "nv2.mp4", "status": "ANALYZED", "dynamic_duration": 500.0, "is_heavy": True})
 
     calls = []
-    cpu_decode_flags = []
     busy_gate = threading.Event()
     release_nv = threading.Event()
 
-    def render(segs, batch, gpu, *_args, **kwargs):
-        calls.append((gpu, segs[0].filepath, kwargs.get("cpu_decode", False)))
-        cpu_decode_flags.append((gpu, kwargs.get("cpu_decode", False)))
+    def render(segs, batch, gpu, *_args, **_kwargs):
+        calls.append((gpu, segs[0].filepath))
         if gpu == "nv":
             busy_gate.set()
             release_nv.wait(timeout=3.0)
@@ -2582,11 +2348,9 @@ def test_qsv_steal_guard_while_upstream_busy(tmp_path, monkeypatch):
     t = threading.Thread(target=orch._render_manager, daemon=True)
     t.start()
     assert busy_gate.wait(3.0)
-    # Give QSV a brief moment to inspect queue while upstream is still busy
     import time
     time.sleep(0.3)
-    assert all(g == "nv" for g, _, _ in calls)
-    # Drain analysis backlog and signal upstream_drained -> long.mp4 now runs via nv_tail_0 or NV/QSV
+    assert all(g == "nv" for g, _ in calls)
     while not orch.analysis_queue.empty():
         orch.analysis_queue.get_nowait()
     orch.upstream_drained.set()
@@ -2608,7 +2372,6 @@ def test_qsv_analysis_assists_medium_heavy_tail_when_short_and_prescreen_drained
         "render": {"batch_max_files": 1},
         "scheduler": {"heavy_file_duration_s": 600.0},
         "yolo": {"enabled": False, "streaming_verify": False},
-        "detection": {"cpu_analysis_workers": 0},
     }
     db.add_file_task("night_3600.mp4", 0, "20260326", "20260326010000", "20260326020000", 3600.0)
     db.add_file_task("med_1200.mp4", 0, "20260326", "20260326180000", "20260326182000", 1200.0)
@@ -2747,93 +2510,6 @@ def test_run_pipeline_stops_on_input_storage_unavailable_and_preserves_pending_t
     assert res2 == {"total": 2, "ok": 1, "failed": 0, "skipped": 0,
                     "remaining": 1, "stopped_reason": "INPUT_STORAGE_UNAVAILABLE"}
     original_close()
-
-
-def test_qsv_tail_closes_eta_handoff_dead_zone(tmp_path, monkeypatch):
-    """Batches in (effective_max_dyn, 180s] must hand off to nv_tail_0 instead of stalling."""
-    import queue as pyqueue
-    import src.pipeline as pipeline
-    from src.hardware import scheduler
-    from src.hardware.scheduler import DualEndedBatchQueue
-
-    db = VlogDatabase(tmp_path / "deadzone.db")
-    cfg = {
-        "pipeline": {"render_start_delay": 0, "render_gpu_policy": "heterogeneous"},
-        "hardware": {"max_nv_concurrency": 3},
-        "render": {"batch_max_files": 1, "max_concurrency": 3, "nv_tail_concurrency": 3, "local_staging_enabled": False},
-    }
-    monkeypatch.setattr(scheduler, "load_config", lambda: cfg)
-    scheduler.reset_semaphores()
-    # 5 batches: 2 NV workers pop heaviest (170s, 170s), leaving 3 queued with 150s <= 180s.
-    # With t_nv_eta = ((3 + 2)/2) * 42 = 105s -> effective_max_dyn = min(180, 147) = 147s < 150s.
-    for index, dyn in enumerate((170, 170, 150, 150, 150)):
-        source = f"dz{index}.mp4"
-        db.add_file_task(source, 0, "20260901", f"20260901000{index}00", f"20260901000{index+1}00", 60)
-        db.set_prescreen_result(source, "STATIC")
-    orch = StreamingOrchestrator(db, "20260901", 0, cfg, dashboard_enabled=False)
-    orch.upstream_drained.set()
-    orch.work_stealing.set_vram_probe_fn(lambda: 0)
-    for index, dyn in enumerate((170, 170, 150, 150, 150)):
-        orch.render_batch_queue.put({"filepath": f"dz{index}.mp4", "status": "ANALYZED",
-                                     "dynamic_duration": dyn, "is_heavy": True})
-    orch.stop_event.set()
-
-    dispatched, nv_pair, release = threading.Event(), threading.Event(), threading.Event()
-    original_queue = pyqueue.Queue
-    q_idx = 0
-    running = 0
-    lock = threading.Lock()
-    calls = []
-
-    class HeavyQueue(DualEndedBatchQueue):
-        def notify_all(self):
-            dispatched.set()
-            return super().notify_all()
-        def pop_heaviest(self, *args, **kwargs):
-            assert dispatched.wait(5)
-            return super().pop_heaviest(*args, **kwargs)
-
-    class LightQueue(original_queue):
-        def get_nowait(self):
-            assert nv_pair.wait(5)
-            raise pyqueue.Empty
-
-    def make_queue(*args, **kwargs):
-        nonlocal q_idx
-        q_idx += 1
-        return (LightQueue if q_idx == 1 else original_queue)(*args, **kwargs)
-
-    def render(_segments, batch, gpu, *_args, **_kwargs):
-        nonlocal running
-        with lock:
-            calls.append((gpu, batch))
-            if gpu == "nv":
-                running += 1
-                if running >= 2:
-                    nv_pair.set()
-                if running == 3:
-                    release.set()
-            else:
-                release.set()
-        try:
-            assert release.wait(5)
-            return str(tmp_path / f"batch{batch}.mp4")
-        finally:
-            if gpu == "nv":
-                with lock:
-                    running -= 1
-
-    monkeypatch.setattr(pipeline, "DualEndedBatchQueue", HeavyQueue)
-    monkeypatch.setattr(pipeline.queue, "Queue", make_queue)
-    monkeypatch.setattr(pipeline, "build_batch_render", render)
-    thread = threading.Thread(target=orch._render_manager, daemon=True)
-    thread.start()
-    thread.join(10)
-    assert not thread.is_alive()
-    assert orch.render_worker_stats["qsv_0"]["handoff_to_nv"] is True
-    assert "nv_tail_0" in orch.render_worker_stats
-    assert all(gpu == "nv" for gpu, _ in calls)
-    db.close()
 
 
 def test_render_staging_stops_only_for_inaccessible_source_directory(tmp_path):

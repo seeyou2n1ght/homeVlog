@@ -2,18 +2,13 @@ from dataclasses import dataclass
 from collections.abc import Callable
 import json
 import logging
-import subprocess
-import threading
 import time
 from itertools import chain
 from pathlib import Path
 
 import numpy as np
 
-from src.hardware.ffmpeg import (
-    run_ffmpeg, get_duration, build_hw_decode_args, FFmpegProcessRegistry,
-    MediaTerminationUnconfirmed, MediaStartTerminationUnconfirmed,
-)
+from src.hardware.ffmpeg import run_ffmpeg, get_duration, build_hw_decode_args, MediaTerminationUnconfirmed
 from src.hardware.scheduler import acquire_with_retry, VideoLease
 from src.core.utils import InputStorageUnavailable, raise_if_storage_unavailable, parse_res
 from src.algorithms.filters import video_frame_to_gray
@@ -55,7 +50,6 @@ def _extract_frame(filepath: str, timestamp: float, width: int, height: int, tim
             frame = np.frombuffer(result.stdout[:expected], dtype=np.uint8).reshape((height, width, 3))
             return frame
         if attempt == 0:
-            import time
             time.sleep(0.1)
 
     if result.returncode != 0:
@@ -490,20 +484,6 @@ def prescreen_file(
                         kf_res = prior_result
             return kf_res
         fallback_error = kf_res.get("error")
-    elif mode == "stream_fps":
-        if prior_active_resolver is not None:
-            is_prior_active = prior_active_resolver()
-        return _prescreen_stream_fps(
-            filepath,
-            duration,
-            segments,
-            width,
-            height,
-            threshold,
-            gpu,
-            timeout=det_cfg.get("prescreen_extract_timeout", 30.0),
-            is_prior_active=is_prior_active,
-        )
     # Less common seek/fallback modes resolve first, before acquiring any lease.
     if prior_active_resolver is not None:
         is_prior_active = prior_active_resolver()
@@ -587,237 +567,5 @@ def prescreen_file(
             "early_stop": False,
             "checked_pairs": len(diffs),
             "ffmpeg_calls": len(ts_list),
-        }),
-    }
-
-
-def _build_stream_fps_args(
-    filepath: str,
-    sample_fps: float,
-    max_frames: int,
-    width: int,
-    height: int,
-    gpu: str,
-) -> list[str]:
-    if gpu == "cpu":
-        hw_args = []
-        vf = f"scale={width}:{height},fps={sample_fps:.6f}"
-    elif gpu == "qsv":
-        hw_args = ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-        vf = f"scale_qsv=w={width}:h={height},hwdownload,format=nv12,fps={sample_fps:.6f}"
-    else:
-        hw_args = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-        vf = f"scale_cuda={width}:{height},hwdownload,format=nv12,fps={sample_fps:.6f}"
-
-    return [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        *hw_args,
-        "-i",
-        str(filepath),
-        "-vf",
-        vf,
-        "-frames:v",
-        str(max_frames),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-",
-    ]
-
-
-def _prescreen_stream_fps(
-    filepath: str,
-    duration: float,
-    segments: int,
-    width: int,
-    height: int,
-    threshold: float,
-    gpu: str,
-    timeout: float,
-    is_prior_active: bool = False,
-) -> dict:
-    """用单个低 FPS 解码流做预筛，避免每个采样点启动一次 seek 进程。"""
-    FFmpegProcessRegistry.reap_cleanups()
-    frame_size = width * height * 3
-    max_frames = max(2, segments + 1)
-    sample_fps = max(1.0 / max(duration, 1.0), segments / max(duration, 1.0))
-    cmd = _build_stream_fps_args(filepath, sample_fps, max_frames, width, height, gpu)
-
-    if gpu == "cpu":
-        from src.hardware.scheduler import get_disk_semaphore
-        io_sem = get_disk_semaphore()
-    elif gpu == "qsv":
-        from src.hardware.scheduler import get_qsv_semaphore
-        io_sem = VideoLease(get_qsv_semaphore())
-    else:
-        from src.hardware.scheduler import get_nv_semaphore
-        io_sem = VideoLease(get_nv_semaphore())
-
-    stderr_lines: list[str] = []
-    diffs: list[float] = []
-    sample_ts: list[float] = []
-    proc: subprocess.Popen | None = None
-    stderr_thread = None
-    watchdog = None
-    expired = threading.Event()
-    completed_read = False
-    effective_threshold = threshold
-
-    # AGENTS.md 铁律：acquire 必须带 timeout 并重试，禁止无限阻塞
-    if not acquire_with_retry(io_sem):
-        logger.warning("prescreen stream_fps: io semaphore acquire timeout for %s", filepath)
-        return {"status": "FAILED", "error": "io semaphore acquire timeout"}
-    process_key = f"prescreen:{filepath}:{time.monotonic()}"
-    try:
-        try:
-            proc = FFmpegProcessRegistry.start(process_key,cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-        except MediaStartTerminationUnconfirmed as error:
-            proc, process_key = error.process, error.process_key
-            raise
-
-        def _read_stderr():
-            if proc and proc.stderr:
-                for line in proc.stderr:
-                    stderr_lines.append(line.decode("utf-8", errors="replace"))
-
-        stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
-        stderr_thread.start()
-        stream_timeout = max(timeout, min(duration * 0.5, 900.0), 60.0)
-
-        def _kill_on_timeout():
-            expired.set()
-            try:
-                FFmpegProcessRegistry.terminate(process_key)
-            except OSError as error:
-                logger.error("prescreen watchdog stop failed for %s: %s", process_key, error)
-
-        watchdog = threading.Timer(stream_timeout, _kill_on_timeout)
-        watchdog.daemon = True
-        watchdog.start()
-
-        try:
-            if proc.stdout is None:
-                return {"status": "FAILED", "error": "ffmpeg stdout 不可用"}
-            
-            first_raw = proc.stdout.read(frame_size)
-            if len(first_raw) < frame_size:
-                # Wait a bit for stderr to populate
-                time.sleep(0.5)
-                err = "".join(stderr_lines[-5:])
-                return {"status": "FAILED", "error": f"stream_fps 首帧读取失败: {err}"}
-
-            first_frame = np.frombuffer(first_raw, dtype=np.uint8).reshape((height, width, 3))
-            prev_frame = first_frame
-            sample_ts.append(0.0)
-
-            for i in range(1, max_frames):
-                raw = proc.stdout.read(frame_size)
-                if len(raw) < frame_size:
-                    break
-
-                curr_frame = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3))
-                mean_luma = float(np.mean(curr_frame))
-                current_threshold = _calc_dynamic_threshold(threshold, mean_luma, is_prior_active=is_prior_active)
-                effective_threshold = current_threshold
-
-                diff_prev = float(
-                    np.mean(np.abs(curr_frame.astype(np.float32) - prev_frame.astype(np.float32)))
-                )
-                diff_first = float(
-                    np.mean(np.abs(curr_frame.astype(np.float32) - first_frame.astype(np.float32)))
-                )
-                d = max(diff_prev, diff_first)
-                diffs.append(d)
-                sample_ts.append(min(i / sample_fps, duration))
-
-                if d > current_threshold:
-                    return {
-                        "status": "SUSPICIOUS",
-                        "result_json": json.dumps({
-                            "mode": "stream_fps",
-                            "sample_ts": sample_ts,
-                            "diffs": diffs,
-                            "max_diff": max(diffs),
-                            "threshold": current_threshold,
-                            "mean_luma": mean_luma,
-                            "early_stop": True,
-                            "checked_pairs": len(diffs),
-                            "ffmpeg_calls": 1,
-                            "sample_fps": sample_fps,
-                        }),
-                    }
-
-                prev_frame = curr_frame
-            completed_read = True
-        finally:
-            watchdog.cancel()
-    finally:
-        if watchdog is not None:
-            watchdog.cancel()
-        try:
-            if proc is not None:
-                if completed_read and not expired.is_set():
-                    try:
-                        FFmpegProcessRegistry.wait_for_exit(proc, timeout=5)
-                        FFmpegProcessRegistry.terminate(process_key)
-                    except subprocess.TimeoutExpired:
-                        expired.set()
-                        FFmpegProcessRegistry.terminate(process_key)
-                        FFmpegProcessRegistry.wait_for_exit(proc, timeout=5)
-                else:
-                    FFmpegProcessRegistry.terminate(process_key)
-                    FFmpegProcessRegistry.wait_for_exit(proc, timeout=5)
-                # Buffered pipe close can block behind an active read lock.
-                if stderr_thread is not None:
-                    stderr_thread.join(timeout=2)
-                    if stderr_thread.is_alive():
-                        raise RuntimeError("prescreen stderr reader termination unconfirmed")
-                for stream in (proc.stdout, proc.stderr):
-                    if stream is not None:
-                        stream.close()
-            if proc is not None:
-                FFmpegProcessRegistry.deregister(process_key, proc)
-        except BaseException as error:
-            if proc is not None:
-                readers = () if stderr_thread is None else (stderr_thread,)
-                FFmpegProcessRegistry.defer_cleanup(process_key, proc, io_sem, readers)
-                raise MediaTerminationUnconfirmed(
-                    f"prescreen termination unconfirmed; retained original lease: {filepath}"
-                ) from error
-            raise
-        io_sem.release()
-
-    if expired.is_set() or (proc and proc.returncode not in (0, None)):
-        err = "".join(stderr_lines[-5:])
-        raise_if_storage_unavailable(filepath, err)
-        return {
-            "status": "FAILED",
-            "error": f"stream_fps ffmpeg 失败，returncode={proc.returncode}: {err}",
-        }
-
-    if not diffs:
-        err = "".join(stderr_lines[-5:])
-        raise_if_storage_unavailable(filepath, err)
-        return {"status": "FAILED", "error": f"stream_fps 没有可比较帧对: {err}"}
-
-    max_diff = max(diffs)
-    status = "SUSPICIOUS" if max_diff > effective_threshold else "STATIC"
-    return {
-        "status": status,
-        "result_json": json.dumps({
-            "mode": "stream_fps",
-            "sample_ts": sample_ts,
-            "diffs": diffs,
-            "max_diff": max_diff,
-            "threshold": effective_threshold,
-            "early_stop": False,
-            "checked_pairs": len(diffs),
-            "ffmpeg_calls": 1,
-            "sample_fps": sample_fps,
         }),
     }

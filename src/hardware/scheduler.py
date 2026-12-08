@@ -9,6 +9,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 import logging
+import math
 import threading
 import time
 
@@ -18,8 +19,10 @@ from src.hardware.ffmpeg import FFmpegProcessRegistry
 logger = logging.getLogger("homevlog")
 
 _disk_semaphore: threading.Semaphore | None = None
-_nv_semaphore: threading.Semaphore | None = None
+_nvenc_semaphore: threading.Semaphore | None = None
+_nvdec_semaphore: threading.Semaphore | None = None
 _qsv_semaphore: threading.Semaphore | None = None
+_qsv_render_semaphore: threading.Semaphore | None = None
 _io_lock = threading.Lock()
 _nvml_initialized: bool = False
 _nvml_lock = threading.Lock()
@@ -47,7 +50,6 @@ class FileBudget:
         self.limit = max(1, int(limit))
         self.available = self.limit
         self.condition = threading.Condition()
-        from collections import deque
         self.waiters = deque()
 
     def acquire(self, timeout=30.0, weight=1, *, cancel_event=None):
@@ -198,88 +200,11 @@ def acquire_with_retry(
     return False
 
 
-_nvenc_semaphore = None
-_nvdec_semaphore = None
-
-class _NvTailCapacity:
-    """Own one temporary slot; closing never releases an active media lease."""
-
-    def __init__(self, budget):
-        self._budget = budget
-
-    def close(self):
-        self._budget._retire_tail_capacity(self)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        self.close()
-
-
-class NvencSemaphore(threading.Semaphore):
-    """Keep normal admission unchanged and lend one slot to a drained tail.
-
-    Callers must establish that upstream work is finished before borrowing.
-    Retirement debt preserves outstanding leases, including Registry-owned
-    deferred cleanup, without blocking scope exit or leaking capacity next day.
-    """
-
-    def __init__(self, value=2):
-        super().__init__(value)
-        self._base_capacity = value
-        self._tail_owner = None
-        self._retirement_debt = 0
-
-    def try_tail_capacity(self, target=3):
-        with self._cond:
-            if (self._base_capacity != 2 or target != 3
-                    or self._tail_owner is not None or self._retirement_debt):
-                return None
-            owner = _NvTailCapacity(self)
-            self._tail_owner = owner
-            self._value += 1
-            self._cond.notify()
-            return owner
-
-    def _retire_tail_capacity(self, owner):
-        with self._cond:
-            if self._tail_owner is not owner:
-                return
-            self._tail_owner = None
-            if self._value:
-                self._value -= 1
-            else:
-                self._retirement_debt = 1
-
-    def release(self, n=1):
-        if n < 1:
-            raise ValueError('n must be one or more')
-        with self._cond:
-            retired = min(n, self._retirement_debt)
-            self._retirement_debt -= retired
-            available = n - retired
-            self._value += available
-            self._cond.notify(available)
-
-
-@contextmanager
-def nv_tail_capacity(enabled=True):
-    """Temporarily lend a third NV slot after the caller's upstream barrier."""
-    owner = get_nvenc_semaphore().try_tail_capacity() if enabled else None
-    try:
-        yield owner is not None
-    finally:
-        if owner is not None:
-            owner.close()
-
-
 def reset_semaphores() -> None:
     """重置缓存的信号量，支持热重载配置或单元测试隔离。"""
-    global _disk_semaphore, _nv_semaphore, _nvenc_semaphore, _nvdec_semaphore, _qsv_semaphore, _qsv_render_semaphore
+    global _disk_semaphore, _nvenc_semaphore, _nvdec_semaphore, _qsv_semaphore, _qsv_render_semaphore
     with _io_lock:
         _disk_semaphore = None
-        _nv_semaphore = None
         _nvenc_semaphore = None
         _nvdec_semaphore = None
         _qsv_semaphore = None
@@ -306,7 +231,7 @@ def get_nvenc_semaphore() -> threading.Semaphore:
             if _nvenc_semaphore is None:
                 config = load_config()
                 limit = config.get("hardware", {}).get("max_nv_concurrency", 2)
-                _nvenc_semaphore = NvencSemaphore(limit)
+                _nvenc_semaphore = threading.Semaphore(limit)
                 _nvenc_semaphore.resource_name = "NVENC hardware"
     return _nvenc_semaphore
 
@@ -330,8 +255,6 @@ def get_nv_semaphore() -> threading.Semaphore:
     """向后兼容别名，返回 NVENC 渲染信号量。"""
     return get_nvenc_semaphore()
 
-
-_qsv_render_semaphore = None
 
 def get_qsv_semaphore() -> threading.Semaphore:
     """获取 Intel QSV 硬件分析解码并发信号量 (默认上限 max_qsv_concurrency - 1，保留通道供渲染)。"""
@@ -391,7 +314,6 @@ class WorkStealingManager:
         self.heavy_duration_s: float = float(sched_cfg.get("heavy_file_duration_s", 600.0))
         self.heavy_nvdec_wait_s: float = float(sched_cfg.get("heavy_nvdec_wait_s", 0.0))
         self.device: str = hw_cfg.get("device", "cuda:0")
-        self.cold_start_burst: bool = sched_cfg.get("cold_start_burst", False)
         self.cooperative_during_render: bool = sched_cfg.get("cooperative_during_render", False)
         self.vram_watermark_mb: int = sched_cfg.get(
             "vram_watermark_mb",
@@ -412,9 +334,7 @@ class WorkStealingManager:
         self.steal_sublongest_min_duration: float = float(
             sched_cfg.get("steal_sublongest_min_duration", 300.0)
         )
-        self._vram_info_fn = get_nv_vram_info
         self._vram_margin_probe_fn = get_nv_vram_free_mb
-        self.heavy_tasks_cleared: bool = True
 
         self._lock = threading.Lock()
         self._slot_condition = threading.Condition(self._lock)
@@ -440,7 +360,7 @@ class WorkStealingManager:
             used_mb = self._vram_probe_fn()
             if used_mb is not None and used_mb >= self.vram_watermark_mb:
                 now = time.monotonic()
-                if now - getattr(self, "_last_vram_warn_time", 0.0) >= 60.0:
+                if now - self._last_vram_warn_time >= 60.0:
                     self._last_vram_warn_time = now
                     logger.warning(
                         "WorkStealing: VRAM usage (%d MB) exceeded watermark (%d MB), yielding NVDEC decode to QSV to prevent OOM (dGPU YOLO & NVENC remain active)",
@@ -452,105 +372,39 @@ class WorkStealingManager:
             logger.debug("WorkStealing: VRAM probe error: %s", e)
         return False
 
-    def has_vram_headroom(self) -> bool:
-        """Admit optional extra work only with a valid sample below the watermark.
-
-        Unlike ordinary decode fallback, an unavailable probe must not authorize
-        an additional NV render worker. This is an admission check, not a lease.
-        """
-        import math
-
-        probe = self._vram_probe_fn
-        if probe is None:
-            return False
+    @staticmethod
+    def _call_vram_probe(fn, gpu_index: int):
         try:
-            used_mb = probe()
-            return (used_mb is not None and math.isfinite(used_mb)
-                    and 0 <= used_mb < self.vram_watermark_mb)
-        except Exception as exc:
-            logger.debug("WorkStealing: extra NV admission probe failed: %s", exc)
-            return False
+            return fn(gpu_index=gpu_index)
+        except TypeError:
+            return fn()
 
     def has_vram_margin(self, min_margin_mb: int = 3072, gpu_index: int = 0) -> bool:
-        """查询 NVIDIA GPU 物理可用显存裕度是否满足工作窃取准入门限。
-
-        返回 True 当且仅当：
-        1. 物理剩余可用显存 >= min_margin_mb (默认 3072 MB)；
-        2. 当前已用显存 < vram_watermark_mb (默认 6200 MB)；
-        3. 探测采样值有效且非 NaN/Inf。
-        若探测不可用、抛出异常或返回 None，则保守返回 False。
-        """
-        import math
-
-        margin_fn = getattr(self, "_vram_margin_probe_fn", None)
-        used_fn = getattr(self, "_vram_probe_fn", None)
-        info_fn = getattr(self, "_vram_info_fn", None)
-
-        if margin_fn is None and used_fn is None:
+        """查询 NVIDIA GPU 物理可用显存裕度是否满足工作窃取准入门限。"""
+        if self._vram_margin_probe_fn is None and self._vram_probe_fn is None:
             return False
-
         free_mb = None
         used_mb = None
-
-        if margin_fn is not None:
+        if self._vram_margin_probe_fn is not None:
             try:
-                try:
-                    sample = margin_fn(gpu_index=gpu_index)
-                except TypeError:
-                    sample = margin_fn()
-                if sample is not None:
-                    if isinstance(sample, dict):
-                        free_mb = sample.get("free_mb")
-                        if "used_mb" in sample and used_mb is None:
-                            used_mb = sample.get("used_mb")
-                    elif isinstance(sample, (int, float)):
-                        free_mb = float(sample)
+                sample = self._call_vram_probe(self._vram_margin_probe_fn, gpu_index)
+                if isinstance(sample, (int, float)):
+                    free_mb = float(sample)
             except Exception as exc:
                 logger.debug("WorkStealing: VRAM margin probe error: %s", exc)
                 return False
-
-        if free_mb is None and info_fn is not None:
+        if self._vram_probe_fn is not None:
             try:
-                try:
-                    info = info_fn(gpu_index=gpu_index)
-                except TypeError:
-                    info = info_fn()
-                if info is not None and isinstance(info, dict):
-                    free_mb = info.get("free_mb")
-                    if "used_mb" in info and used_mb is None:
-                        used_mb = info.get("used_mb")
-            except Exception as exc:
-                logger.debug("WorkStealing: VRAM info probe error: %s", exc)
-                return False
-
-        if used_fn is not None:
-            try:
-                try:
-                    u_sample = used_fn(gpu_index=gpu_index)
-                except TypeError:
-                    u_sample = used_fn()
-                if u_sample is not None and isinstance(u_sample, (int, float)):
+                u_sample = self._call_vram_probe(self._vram_probe_fn, gpu_index)
+                if isinstance(u_sample, (int, float)):
                     used_mb = float(u_sample)
             except Exception as exc:
                 logger.debug("WorkStealing: VRAM used probe error: %s", exc)
                 return False
-
-        if free_mb is None and used_mb is not None:
-            total_mb = getattr(self, "vram_total_mb", 8192)
-            free_mb = total_mb - used_mb
-
-        if free_mb is None or not math.isfinite(free_mb):
+        if free_mb is None or not math.isfinite(free_mb) or free_mb < min_margin_mb:
             return False
-
-        if free_mb < min_margin_mb:
+        if used_mb is not None and (not math.isfinite(used_mb) or used_mb >= self.vram_watermark_mb):
             return False
-
-        if used_mb is not None:
-            if not math.isfinite(used_mb):
-                return False
-            if used_mb >= self.vram_watermark_mb:
-                return False
-
         return True
 
     def can_worker_0_steal(
@@ -558,42 +412,20 @@ class WorkStealingManager:
         queue_size: int,
         heavy_tasks_cleared: bool = True,
     ) -> bool:
-        """评估 Worker 0 尾段工作窃取五道门限准入策略 (Five-Gate Admission):
-        Gate 1: 启用开关 (steal_enabled)；
-        Gate 2: 夜间重任务已出清 (heavy_tasks_cleared is True)；
-        Gate 3: Worker 0 NVDEC 算力空闲 (active_nv_decoders < max_nv_decoders)；
-        Gate 4: QSV 队列积压超过门限 (queue_size >= steal_backlog_threshold)；
-        Gate 5: 物理空闲显存裕度充沛 (has_vram_margin(steal_vram_margin_mb))。
-        """
+        """评估 Worker 0 尾段工作窃取五道门限准入策略 (Five-Gate Admission)。"""
         with self._lock:
-            if not getattr(self, "steal_enabled", True):
-                return False
-            if not heavy_tasks_cleared:
-                return False
-            if self._active_nv_decoders >= self.max_nv_decoders:
-                return False
-            if queue_size < getattr(self, "steal_backlog_threshold", 2):
-                return False
-            margin_mb = getattr(self, "steal_vram_margin_mb", 3072)
-            if not self.has_vram_margin(margin_mb):
-                return False
-            return True
-
-    def enable_cold_start_burst(self) -> None:
-        """激活冷启动破冰模式：在渲染任务就绪前优先调用 NVDEC 协同解码冲刷队列。"""
-        with self._lock:
-            self.cold_start_burst = True
-
-    def disable_cold_start_burst(self) -> None:
-        """停用冷启动破冰模式，回归常规水位线管控。"""
-        with self._lock:
-            self.cold_start_burst = False
+            return (
+                self.steal_enabled
+                and heavy_tasks_cleared
+                and self._active_nv_decoders < self.max_nv_decoders
+                and queue_size >= self.steal_backlog_threshold
+                and self.has_vram_margin(self.steal_vram_margin_mb)
+            )
 
     def register_render_start(self) -> None:
         """Pass 2 NVENC 渲染批次开始信号。"""
         with self._lock:
             self._render_active_count += 1
-            self.cold_start_burst = False
             if not self.cooperative_during_render:
                 self._state = "RENDER_PREEMPTION_YIELD"
 
@@ -688,27 +520,17 @@ class WorkStealingManager:
                 self._state = "RENDER_PREEMPTION_YIELD"
                 return "qsv"
 
-            # 冷启动破冰协同条件：显式启用了 cold_start_burst 且队列有一定积压 (> watermark_low) 且无渲染运行
-            is_cold_burst = (
-                self.cold_start_burst
-                and self._render_active_count == 0
-                and queue_size > self.watermark_low
-            )
-            is_queue_backlog = (queue_size >= self.watermark_high)
-
-            if is_cold_burst or is_queue_backlog:
+            if queue_size >= self.watermark_high:
                 if self._active_nv_decoders < self.max_nv_decoders:
                     self._state = "COOPERATIVE_BURST"
                     return "cuda"
-                else:
-                    return "qsv"
-            elif queue_size <= self.watermark_low:
+                return "qsv"
+            if queue_size <= self.watermark_low:
                 self._state = "NORMAL_DECOUPLED"
                 return "qsv"
-            else:
-                if self._state in ("COOPERATIVE_BURST", "COOPERATIVE_RENDER_COEXIST") and self._active_nv_decoders < self.max_nv_decoders:
-                    return "cuda"
-                return "qsv"
+            if self._state in ("COOPERATIVE_BURST", "COOPERATIVE_RENDER_COEXIST") and self._active_nv_decoders < self.max_nv_decoders:
+                return "cuda"
+            return "qsv"
 
     def acquire_nvdec_slot(self, timeout: float = 0.0, is_stolen: bool = False) -> bool:
         """尝试占用一个 NVDEC 解码协同槽位。若 timeout > 0，在槽位满时等待释放。"""
@@ -747,7 +569,7 @@ class WorkStealingManager:
         """上下文管理器：自动决策解码设备并在使用 CUDA 时安全管理 NVDEC 槽位生命周期。"""
         is_heavy = (file_duration >= self.heavy_duration_s)
         # 重型文件等待 NVDEC 槽位释放（NVDEC 100s 远快于 QSV 800s）；轻型文件不等待即刻让步 QSV
-        timeout = float(getattr(self, "heavy_nvdec_wait_s", 120.0)) if is_heavy else 0.0
+        timeout = self.heavy_nvdec_wait_s if is_heavy else 0.0
         device = self.get_analysis_device(
             queue_size,
             prescreen_idle=prescreen_idle,
@@ -805,22 +627,15 @@ class DualEndedBatchQueue:
                 dynamic_duration=float(dynamic_duration),
                 sequence=self._seq,
             )
-            inserted = False
             for idx, existing in enumerate(self._items):
                 if item.dynamic_duration > existing.dynamic_duration:
                     self._items.insert(idx, item)
-                    inserted = True
                     break
-                elif item.dynamic_duration == existing.dynamic_duration:
-                    if item.sequence < existing.sequence:
-                        self._items.insert(idx, item)
-                        inserted = True
-                        break
-            if not inserted:
+            else:
                 self._items.append(item)
             self._not_empty.notify()
 
-    def pop_heaviest(self, timeout: float = 0.5, *, preferred_batch: int | None = None) -> RenderBatchItem | None:
+    def pop_heaviest(self, timeout: float = 0.5) -> RenderBatchItem | None:
         """NVENC 消费入口：从队首取出动态时长最大的批次 (LPT)。"""
         with self._not_empty:
             deadline = time.monotonic() + timeout
@@ -829,11 +644,6 @@ class DualEndedBatchQueue:
                 if remaining <= 0:
                     return None
                 self._not_empty.wait(timeout=min(0.5, remaining))
-            if preferred_batch is not None:
-                for item in self._items:
-                    if item.b_idx == preferred_batch:
-                        self._items.remove(item)
-                        return item
             return self._items.popleft()
 
     def steal_lightest(self, max_dynamic_s: float, eligible_fn=None) -> RenderBatchItem | None:

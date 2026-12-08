@@ -12,7 +12,6 @@
 import json
 import logging
 from datetime import datetime, timedelta
-import sys
 import threading
 import time
 from pathlib import Path
@@ -25,22 +24,45 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-# Windows 控制台编码防护 (安全向下兼容 UTF-8)
-if sys.platform == "win32":
-    try:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-    try:
-        if hasattr(sys.stderr, "reconfigure"):
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
 console = Console()
 
-# DEFAULT_DEVICE_INFO removed in favor of dynamic hardware summary
+
+def _short_cam_name(camera_display_names: Optional[Dict[int, str]], cam: int) -> str:
+    cam_text = camera_display_names.get(cam, f"Cam {cam}") if camera_display_names else f"Cam {cam}"
+    return cam_text.split(" (")[0] if " (" in cam_text else cam_text
+
+
+def _kv_grid() -> Table:
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="bold cyan", justify="right")
+    grid.add_column(style="white")
+    return grid
+
+
+def empty_status_report(
+    *, dates: Optional[List[str]] = None, cam_index: Optional[int] = None,
+    only_failed: bool = False, show_all: bool = False, recent_days: int = 14,
+) -> Dict[str, Any]:
+    return {
+        "summary": {
+            "total_groups": 0, "completed": 0, "failed": 0, "rendering": 0,
+            "pending": 0, "archived_offline": 0, "archive_unchecked": 0, "total_files": 0,
+            "total_source_hours": 0.0, "total_output_gb": 0.0,
+        },
+        "hidden_completed_count": 0,
+        "filters": {
+            "dates": dates or [], "cam_index": cam_index,
+            "only_failed": only_failed, "show_all": show_all, "recent_days": recent_days,
+        },
+        "groups": [],
+    }
+
+
+def empty_dry_run_plan() -> Dict[str, Any]:
+    return {
+        "read_only": True, "total_groups": 0, "total_files": 0,
+        "total_source_hours": 0.0, "action_counts": {}, "groups": [],
+    }
 
 
 def is_interactive_terminal() -> bool:
@@ -69,13 +91,13 @@ def get_hardware_summary_string(config: Optional[Dict[str, Any]] = None) -> str:
         det_cfg = config.get("detection", {}) or {}
         hw_cfg = config.get("hardware", {}) or {}
         render_cfg = config.get("render", {}) or {}
-        policy = str(pipe_cfg.get("render_gpu_policy", "hybrid")).strip().lower()
-        analysis_w = int(det_cfg.get("analysis_max_workers", 4))
+        policy = str(pipe_cfg.get("render_gpu_policy", "heterogeneous")).strip().lower()
+        analysis_w = int(det_cfg.get("analysis_max_workers", 3))
         nv_w = int(hw_cfg.get("max_nv_concurrency", render_cfg.get("max_concurrency", 2)))
         gpu_label = f"独显 {dev_clean}" if dev_clean else "独立显卡"
-        if policy == "hybrid":
+        if policy == "heterogeneous":
             return f"{gpu_label}（AI 精析 {analysis_w}W + NVENC 渲染 {nv_w}W）＋ QSV 核显（粗筛 + 轻批渲染）"
-        if policy in ("nvenc_only", "gpu_only"):
+        if policy == "nv_only":
             return f"{gpu_label}（AI 精析 {analysis_w}W + NVENC 渲染 {nv_w}W）＋ 核显/CPU（粗筛）"
         if policy == "qsv_only":
             return f"QSV 核显（粗筛 + 渲染）＋ {gpu_label}（AI 精析 {analysis_w}W）"
@@ -97,9 +119,7 @@ def print_batch_startup_banner(
     if not device_info:
         device_info = get_hardware_summary_string(config=config)
 
-    table = Table.grid(padding=(0, 2))
-    table.add_column(style="bold cyan", justify="right")
-    table.add_column(style="white")
+    table = _kv_grid()
 
     start_date, end_date = date_range
     date_str = f"{start_date} ~ {end_date}" if start_date != end_date else start_date
@@ -136,10 +156,7 @@ def print_startup_banner(
         device_info = get_hardware_summary_string(config=config)
 
     hours = total_duration_s / 3600.0
-
-    table = Table.grid(padding=(0, 2))
-    table.add_column(style="bold cyan", justify="right")
-    table.add_column(style="white")
+    table = _kv_grid()
 
     cam_label = cam_name or f"Cam {cam_index}"
     progress_tag = f" [bold cyan]{batch_progress}[/]" if batch_progress else ""
@@ -416,9 +433,7 @@ def build_status_report(
     for r in rows:
         d = str(r["date"])
         cam = int(r["cam_index"])
-        cam_text = camera_display_names.get(cam, f"Cam {cam}") if camera_display_names else f"Cam {cam}"
-        if " (" in cam_text:
-            cam_text = cam_text.split(" (")[0]
+        cam_text = _short_cam_name(camera_display_names, cam)
         total_f = int(r["total_files"] or 0)
         p_done = int(r["prescreen_done"] or 0)
         sus_cnt = int(r["suspicious_count"] or 0)
@@ -572,15 +587,14 @@ def print_status_table(
         border_style="dim",
         expand=False,
     )
-    table.add_column("序号", justify="center", style="dim", no_wrap=True)
-    table.add_column("归档日期", justify="center", style="bold yellow", no_wrap=True)
-    table.add_column("监控机位", justify="center", style="green", no_wrap=True)
-    table.add_column("切片数", justify="right", style="cyan", no_wrap=True)
-    table.add_column("素材时长", justify="right", style="yellow", no_wrap=True)
-    table.add_column("预筛选进度", justify="center", style="white", no_wrap=True)
-    table.add_column("AI精析进度", justify="center", style="white", no_wrap=True)
-    table.add_column("成片状态", justify="center", no_wrap=True)
-    table.add_column("成片体积/时长", justify="right", style="magenta", no_wrap=True)
+    for header, justify, style in (
+        ("序号", "center", "dim"), ("归档日期", "center", "bold yellow"),
+        ("监控机位", "center", "green"), ("切片数", "right", "cyan"),
+        ("素材时长", "right", "yellow"), ("预筛选进度", "center", "white"),
+        ("AI精析进度", "center", "white"), ("成片状态", "center", None),
+        ("成片体积/时长", "right", "magenta"),
+    ):
+        table.add_column(header, justify=justify, style=style, no_wrap=True)
 
     failures: List[str] = []
     for idx, item in enumerate(groups, 1):
@@ -705,9 +719,7 @@ def build_dry_run_plan(
         else:
             action = "ANALYZE_AND_RENDER"
 
-        cam_text = camera_display_names.get(cam, f"Cam {cam}") if camera_display_names else f"Cam {cam}"
-        if " (" in cam_text:
-            cam_text = cam_text.split(" (")[0]
+        cam_text = _short_cam_name(camera_display_names, cam)
 
         action_counts[action] = action_counts.get(action, 0) + 1
         total_files += n_files
@@ -771,9 +783,7 @@ def print_dry_run_plan(
         for k, v in counts.items()
     ) or "[dim]无待执行组[/dim]"
 
-    summary_grid = Table.grid(padding=(0, 2))
-    summary_grid.add_column(style="bold cyan", justify="right")
-    summary_grid.add_column(style="white")
+    summary_grid = _kv_grid()
     summary_grid.add_row("🎯 规划执行组:", f"共 [bold yellow]{plan['total_groups']}[/] 个日期机位组 (只读模式，未扫描/未写入数据库)")
     summary_grid.add_row("📌 动作分布:", breakdown)
     summary_grid.add_row("⚙️ 执行阶段:", f"[bold magenta]{stage.upper()}[/] (跳过渲染: {skip_render})")
@@ -975,9 +985,6 @@ class PipelineDashboard:
 
         self.recent_alerts: List[str] = []
 
-        # 渲染批次文件级真实计数
-        self.render_inflight_files = 0
-
         # 无头/非交互环境流式汇报器
         self.tracker: Optional[PlainProgressTracker] = (
             PlainProgressTracker(
@@ -1085,19 +1092,6 @@ class PipelineDashboard:
                 self.render_total = total
             if speed_str:
                 self.last_render_speed = speed_str
-        self.update_view()
-
-    def render_batch_dispatched(self, n_files: int) -> None:
-        """批次投递渲染队列：在飞渲染文件数增加。"""
-        with self._lock:
-            self.render_inflight_files += max(0, n_files)
-        self.update_view()
-
-    def render_batch_finished(self, n_files: int) -> None:
-        """批次渲染终结时扣除在飞文件数。"""
-        with self._lock:
-            n = max(0, n_files)
-            self.render_inflight_files = max(0, self.render_inflight_files - n)
         self.update_view()
 
     def set_queue_status(self, prescreen_q: int, analysis_q: int, render_q: int) -> None:

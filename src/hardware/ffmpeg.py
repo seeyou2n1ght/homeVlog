@@ -1,5 +1,4 @@
 import logging
-import hashlib
 from pathlib import Path
 import os
 import subprocess
@@ -10,8 +9,6 @@ from dataclasses import dataclass
 
 from src.core.config import load_config
 from src.core.process_lock import OwnedProcessJob
-
-MEDIA_IMPLEMENTATION_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 logger = logging.getLogger("homevlog")
 
@@ -391,7 +388,6 @@ def run_ffmpeg(
     args: list[str],
     timeout: float | None = None,
     capture_output: bool = True,
-    log_stderr: bool = False,
     stdout_consumer=None,
     io_timeout: float | None = None,
     io_lease=None,
@@ -681,58 +677,3 @@ def build_hw_decode_args(
         args += ["-vframes", str(vframes)]
     args += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     return args
-
-
-def reader_process_state(pid: int, *, handle: int | None = None) -> dict:
-    """Read only: identify a process instance and verify kernel termination."""
-    if os.name != "nt":
-        import psutil
-
-        try:
-            process = psutil.Process(pid)
-            return {
-                "pid": pid,
-                "created": repr(process.create_time()),
-                "platform": os.name,
-                "kernel_ended": process.status() == psutil.STATUS_ZOMBIE,
-            }
-        except psutil.NoSuchProcess:
-            return {"pid": pid, "missing": True}
-
-    import ctypes
-    import _winapi
-    from ctypes import wintypes
-
-    api = ctypes.WinDLL("kernel32", use_last_error=True)
-    api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    api.OpenProcess.restype = wintypes.HANDLE
-    api.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-    api.GetProcessTimes.restype = wintypes.BOOL
-    api.CloseHandle.argtypes = [wintypes.HANDLE]
-    api.CloseHandle.restype = wintypes.BOOL
-
-    owns = handle is None
-    if owns:
-        handle = api.OpenProcess(0x100000 | 0x1000, False, pid)
-        if not handle:
-            error = ctypes.get_last_error()
-            if error == 87:
-                return {"pid": pid, "missing": True}
-            raise ctypes.WinError(error)
-
-    try:
-        times = [wintypes.FILETIME() for _ in range(4)]
-        if not api.GetProcessTimes(int(handle), *(ctypes.byref(value) for value in times)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        result = _winapi.WaitForSingleObject(int(handle), 0)
-        if result not in (_winapi.WAIT_OBJECT_0, _winapi.WAIT_TIMEOUT):
-            raise RuntimeError(f"Cannot inspect reader kernel state: {result}")
-        return {
-            "pid": pid,
-            "created": str(times[0].dwLowDateTime | (times[0].dwHighDateTime << 32)),
-            "platform": os.name,
-            "kernel_ended": result == _winapi.WAIT_OBJECT_0,
-        }
-    finally:
-        if owns and not api.CloseHandle(handle):
-            raise ctypes.WinError(ctypes.get_last_error())

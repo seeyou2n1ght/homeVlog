@@ -16,30 +16,6 @@ from pathlib import Path
 import pytest
 from unittest.mock import MagicMock, patch
 
-
-@pytest.mark.parametrize("used, expected", [(0, True), (6199, True), (6200, False),
-    (7686, False), (None, False), (-1, False), (float("nan"), False), (float("inf"), False)])
-def test_extra_nv_admission_requires_measured_vram_headroom(used, expected):
-    from src.hardware.scheduler import WorkStealingManager
-
-    manager = WorkStealingManager({"scheduler": {"vram_watermark_mb": 6200}})
-    manager.set_vram_probe_fn(lambda: used)
-    assert manager.has_vram_headroom() is expected
-
-
-def test_extra_nv_admission_rejects_unavailable_or_failed_probe():
-    from src.hardware.scheduler import WorkStealingManager
-
-    manager = WorkStealingManager({})
-    manager.set_vram_probe_fn(None)
-    assert not manager.has_vram_headroom()
-
-    def failed():
-        raise OSError("NVML unavailable")
-
-    manager.set_vram_probe_fn(failed)
-    assert not manager.has_vram_headroom()
-
 from src.core.utils import check_disk_space
 from src.hardware.scheduler import (
     WorkStealingManager,
@@ -87,7 +63,6 @@ class TestWorkStealingScheduler:
             "hardware": {"device": "cuda:0"},
         }
         mgr = WorkStealingManager(config=cfg)
-        mgr.disable_cold_start_burst()
         mgr.set_vram_probe_fn(lambda: 3000)
 
         # 1. 低于高水位线时，默认 QSV 解耦独占
@@ -177,7 +152,6 @@ class TestWorkStealingScheduler:
             "hardware": {"device": "cuda:0"},
         }
         mgr = WorkStealingManager(config=cfg)
-        mgr.disable_cold_start_burst()
 
         # 模拟显存水位安全 (4000MB < 6000MB)：高队列时允许 CUDA 协同
         mgr.set_vram_probe_fn(lambda: 4000)
@@ -203,7 +177,6 @@ class TestWorkStealingScheduler:
             "hardware": {"device": "cuda:0"},
         }
         mgr = WorkStealingManager(config=cfg)
-        mgr.disable_cold_start_burst()
         mgr.set_vram_probe_fn(lambda: 3000)
 
         # 在高水位下租用设备
@@ -217,146 +190,6 @@ class TestWorkStealingScheduler:
 
         # 退出上下文后自动释放槽位
         assert mgr.active_nv_decoders == 0
-
-
-def _assert_nv_available(budget, count):
-    acquired = 0
-    try:
-        for _ in range(count):
-            assert budget.acquire(blocking=False)
-            acquired += 1
-        assert not budget.acquire(blocking=False)
-    finally:
-        if acquired:
-            budget.release(acquired)
-
-
-def test_nv_tail_scope_preserves_normal_admission_and_restores_capacity(monkeypatch):
-    from src.hardware import scheduler
-    budget = scheduler.NvencSemaphore(2)
-    monkeypatch.setattr(scheduler, 'get_nvenc_semaphore', lambda: budget)
-    assert type(budget).acquire is threading.Semaphore.acquire
-    _assert_nv_available(budget, 2)
-    with scheduler.nv_tail_capacity(False) as granted:
-        assert not granted
-        _assert_nv_available(budget, 2)
-    with pytest.raises(RuntimeError, match='tail failed'):
-        with scheduler.nv_tail_capacity() as granted:
-            assert granted
-            _assert_nv_available(budget, 3)
-            with scheduler.nv_tail_capacity() as second:
-                assert not second
-            raise RuntimeError('tail failed')
-    _assert_nv_available(budget, 2)
-    with scheduler.nv_tail_capacity() as next_day:
-        assert next_day
-    _assert_nv_available(budget, 2)
-
-
-@pytest.mark.parametrize('base,target', [(1, 3), (3, 3), (4, 3), (2, 2), (2, 4)])
-def test_nv_tail_capacity_only_lends_one_slot_to_two_slot_budget(base, target):
-    from src.hardware.scheduler import NvencSemaphore
-    budget = NvencSemaphore(base)
-    assert budget.try_tail_capacity(target) is None
-    _assert_nv_available(budget, base)
-
-
-@pytest.mark.parametrize('batched_release', [False, True])
-def test_nv_tail_retirement_preserves_active_leases_until_real_release(batched_release):
-    from src.hardware.scheduler import NvencSemaphore
-    budget = NvencSemaphore(2)
-    owner = budget.try_tail_capacity()
-    assert owner is not None
-    assert all(budget.acquire(blocking=False) for _ in range(3))
-    owner.close()
-    owner.close()
-    assert budget.try_tail_capacity() is None
-    assert not budget.acquire(blocking=False)
-    if batched_release:
-        budget.release(3)
-    else:
-        budget.release()
-        assert not budget.acquire(blocking=False), 'First release must retire the extra slot'
-        budget.release(2)
-    _assert_nv_available(budget, 2)
-    next_owner = budget.try_tail_capacity()
-    assert next_owner is not None
-    owner.close()  # An old owner's close cannot revoke the next day's slot.
-    _assert_nv_available(budget, 3)
-    next_owner.close()
-    _assert_nv_available(budget, 2)
-
-
-@pytest.mark.parametrize('n', [0, -1])
-def test_nv_tail_invalid_release_does_not_change_retirement(n):
-    from src.hardware.scheduler import NvencSemaphore
-    budget = NvencSemaphore(2)
-    owner = budget.try_tail_capacity()
-    assert all(budget.acquire(blocking=False) for _ in range(3))
-    owner.close()
-    with pytest.raises(ValueError):
-        budget.release(n)
-    assert budget.try_tail_capacity() is None
-    budget.release(3)
-    _assert_nv_available(budget, 2)
-
-
-def test_nv_tail_concurrent_requests_grant_exactly_one_owner():
-    from src.hardware.scheduler import NvencSemaphore
-    budget = NvencSemaphore(2)
-    start = threading.Barrier(9)
-    owners = []
-    lock = threading.Lock()
-
-    def request():
-        start.wait(timeout=5)
-        owner = budget.try_tail_capacity()
-        with lock:
-            owners.append(owner)
-
-    threads = [threading.Thread(target=request) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    start.wait(timeout=5)
-    for thread in threads:
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-    assert len(owners) == 8
-    granted = [owner for owner in owners if owner is not None]
-    assert len(granted) == 1
-    _assert_nv_available(budget, 3)
-    granted[0].close()
-    _assert_nv_available(budget, 2)
-
-
-def test_nv_tail_deferred_registry_cleanup_keeps_original_video_lease(monkeypatch):
-    from src.hardware import ffmpeg, scheduler
-    registry = ffmpeg.FFmpegProcessRegistry
-    for name in ('_processes', '_jobs', '_deferred'):
-        monkeypatch.setattr(registry, name, {})
-    budget, disk = scheduler.NvencSemaphore(2), scheduler.FileBudget(3)
-    monkeypatch.setattr(scheduler, 'get_disk_semaphore', lambda: disk)
-    owner = budget.try_tail_capacity()
-    leases = [scheduler.VideoLease(budget) for _ in range(3)]
-    assert all(lease.acquire(timeout=1) for lease in leases)
-    process = MagicMock(stdout=None, stderr=None)
-    process.poll.return_value = None
-    registry.defer_cleanup('nv_tail_test', process, leases[2])
-    owner.close()
-    assert disk.available == 0
-    assert registry.reap_cleanups() == {'recovered': [], 'pending': ['nv_tail_test']}
-    assert budget.try_tail_capacity() is None
-    assert not budget.acquire(blocking=False)
-    process.poll.return_value = 0
-    assert registry.reap_cleanups() == {'recovered': ['nv_tail_test'], 'pending': []}
-    assert disk.available == 1
-    assert not budget.acquire(blocking=False), 'Recovered lease must repay retirement debt'
-    assert registry.reap_cleanups() == {'recovered': [], 'pending': []}
-    assert disk.available == 1
-    leases[0].release()
-    leases[1].release()
-    assert disk.available == 3
-    _assert_nv_available(budget, 2)
 
 
 class TestHardwareSemaphoresAndProtection:
@@ -426,7 +259,6 @@ class TestSystemMonitoring:
         data = monitor.stages_data()
         assert [(s["name"], s["duration"], s["include_in_total"], s["avg_cpu"]) for s in data] == [
             ("pipeline", 4.0, True, 25.0), ("render_tail", 2.0, False, 25.0)]
-        assert "TOTAL: 4.0s" in monitor.summary()
         assert not monitor._active_stages
         monitor.reset()
         assert monitor.stages_data() == []
@@ -476,26 +308,6 @@ class TestSystemMonitoring:
         dump_path = tmp_path / "perf.json"
         perf.dump(dump_path)
         assert dump_path.exists()
-
-    def test_cold_start_burst_requires_backlog(self):
-        """测试冷启动破冰只在队列有积压 (> watermark_low) 时启用，尾部任务绝不滥用独显 NVDEC。"""
-        cfg = {
-            "scheduler": {"watermark_high": 10, "watermark_low": 3, "nvdec_cooperative": True, "max_nv_decoders": 1},
-            "hardware": {"device": "cuda:0"},
-        }
-        mgr = WorkStealingManager(config=cfg)
-        mgr.enable_cold_start_burst()
-        mgr.set_vram_probe_fn(lambda: 3000)
-
-        # 尾部少量任务 (1 <= queue_size <= 3): 即使冷启动也不借调 CUDA，全部由 QSV 处理
-        assert mgr.get_analysis_device(queue_size=1) == "qsv"
-        assert mgr.get_analysis_device(queue_size=2) == "qsv"
-        assert mgr.get_analysis_device(queue_size=3) == "qsv"
-        assert mgr.state == "NORMAL_DECOUPLED"
-
-        # 队列积压超过 watermark_low (queue_size=4 > 3): 触发破冰借调 CUDA
-        assert mgr.get_analysis_device(queue_size=4) == "cuda"
-        assert mgr.state == "COOPERATIVE_BURST"
 
 
 def test_pipe_decode_watchdog_terminates_hang(tmp_path):
@@ -718,82 +530,6 @@ def test_legacy_config_tracks_core_reload_and_preserves_explicit_overrides(tmp_p
         legacy.__dict__.update(saved_overrides)
 
 
-
-
-
-class TestAutoTuner:
-    """测试异构硬件自适应画像探测与参数推导 (Hardware Auto-Tuner)。"""
-
-    def test_autotune_hardware_profile_derivations(self):
-        from src.hardware.autotune import HardwareSnapshot, compute_optimal_concurrency
-
-        # 1. 典型 8GB 显卡 (如 RTX 3060Ti / 4060) + 16 线程 CPU + QSV
-        snap_8g = HardwareSnapshot(
-            cpu_logical=16,
-            cpu_physical=10,
-            ram_total_gb=32.0,
-            has_cuda=True,
-            nv_device_count=1,
-            nv_vram_mb=8192,
-            has_nvenc=True,
-            has_qsv=True,
-        )
-        opt_8g = compute_optimal_concurrency(snap_8g)
-        assert opt_8g["hardware"]["max_nv_concurrency"] == 2
-        assert opt_8g["scheduler"]["max_nv_decoders"] == 2
-        assert opt_8g["render"]["max_concurrency"] == 3  # 2 NVENC + 1 QSV
-        assert opt_8g["detection"]["analysis_max_workers"] == 7  # 对齐 QSV 分析上限
-        assert opt_8g["scheduler"]["vram_watermark_mb"] == int(8192 * 0.78)
-
-        # 2. 24GB 顶级显卡 (如 RTX 4090 / 3090)
-        snap_24g = HardwareSnapshot(
-            cpu_logical=32,
-            cpu_physical=16,
-            ram_total_gb=64.0,
-            has_cuda=True,
-            nv_device_count=1,
-            nv_vram_mb=24576,
-            has_nvenc=True,
-            has_qsv=True,
-        )
-        opt_24g = compute_optimal_concurrency(snap_24g)
-        assert opt_24g["hardware"]["max_nv_concurrency"] == 2
-        assert opt_24g["scheduler"]["max_nv_decoders"] == 2
-        assert opt_24g["render"]["max_concurrency"] == 3
-
-        # 3. 纯核显/CPU 环境 (无独立显卡)
-        snap_igpu = HardwareSnapshot(
-            cpu_logical=8,
-            cpu_physical=4,
-            ram_total_gb=16.0,
-            has_cuda=False,
-            has_nvenc=False,
-            has_qsv=True,
-        )
-        opt_igpu = compute_optimal_concurrency(snap_igpu)
-        assert opt_igpu["hardware"]["max_nv_concurrency"] == 0
-        assert opt_igpu["scheduler"]["nvdec_cooperative"] is False
-        assert opt_igpu["render"]["max_concurrency"] == 1
-
-    def test_autotune_applies_without_overriding_explicit_config(self):
-        from src.hardware.autotune import apply_auto_tune
-
-        # auto_tune 为 False 时不发生改动
-        cfg_disabled = {"scheduler": {"auto_tune": False, "watermark_high": 10}}
-        res_disabled = apply_auto_tune(cfg_disabled, in_place=False)
-        assert res_disabled == cfg_disabled
-
-        # auto_tune 为 True 时注入推荐参数，但保留已有显式键
-        cfg_enabled = {
-            "scheduler": {"auto_tune": True, "watermark_high": 99},
-            "render": {"custom_user_key": "user_value"},
-        }
-        res_enabled = apply_auto_tune(cfg_enabled, in_place=False)
-        assert res_enabled["scheduler"]["watermark_high"] == 99  # 保留显式配置
-        assert res_enabled["render"]["custom_user_key"] == "user_value"
-        assert "max_concurrency" in res_enabled["render"]  # 自动补全推荐并发
-
-
 def test_cooperative_render_hysteresis():
     """测试渲染协同下的滞回比较器 (Hysteresis) 机制，防止频繁让步震荡。"""
     cfg = {
@@ -986,25 +722,17 @@ def test_scheduler_work_stealing_config_validation():
         validate_config({**base, "scheduler": {"steal_sublongest_min_duration": 1200.0, "steal_sublongest_max_duration": 600.0}})
 
 
-def test_analysis_queue_get_short_and_has_short_tasks():
-    import queue
+def test_analysis_queue_has_short_tasks():
     from src.stages.pipeline_types import AnalysisQueue
 
     q = AnalysisQueue()
     q.put({"filepath": "heavy_3900.mp4", "file_duration": 3900.0, "file_start_time": "20260326010000"})
     q.put({"filepath": "short_350.mp4", "file_duration": 350.0, "file_start_time": "20260326060000"})
-    q.put({"filepath": "short_120.mp4", "file_duration": 120.0, "file_start_time": "20260326070000"})
 
     assert q.has_short_tasks(600.0) is True
-    first = q.get_short(block=False, max_duration=600.0)
-    assert first["filepath"] == "short_350.mp4"
-    second = q.get_short(block=False, max_duration=600.0)
-    assert second["filepath"] == "short_120.mp4"
-
+    q.get(block=False)
+    q.get(block=False)
     assert q.has_short_tasks(600.0) is False
-    with pytest.raises(queue.Empty):
-        q.get_short(block=False, max_duration=600.0)
-    assert q.get(block=False)["filepath"] == "heavy_3900.mp4"
 
 
 def test_dual_ended_batch_queue_steal_lightest_eligible_fn():

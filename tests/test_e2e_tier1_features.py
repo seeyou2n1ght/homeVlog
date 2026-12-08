@@ -14,7 +14,7 @@ from src.algorithms.filters import AudioEnergyVAD
 from src.core import config as core_config
 from src.core.database import VlogDatabase
 from src.core.profiles import resolve_profile_config
-from src.hardware import autotune, scheduler
+from src.hardware import scheduler
 from src.stages.companion import bind_delivery_mapping
 from src.stages.detector import MotionDetector
 from src.stages.pipeline_types import AnalysisQueue
@@ -742,14 +742,6 @@ def test_t1_f11_01_full_unit_and_subsystem_regression_pass(tmp_path):
     db.close()
 
 
-def test_t1_f11_02_system_doctor_diagnostic_report_pass():
-    """TC-T1-F11-02: Verify doctor autotune probe executes cleanly without unhandled exceptions."""
-    snap = autotune.probe_hardware()
-    assert snap is not None
-    assert hasattr(snap, "cpu_logical") or hasattr(snap, "cpu_physical")
-    assert hasattr(snap, "has_cuda")
-
-
 def test_t1_f11_03_code_linter_hygiene_pass():
     """TC-T1-F11-03: Verify core configuration and schedule modules are free of syntax issues."""
     import py_compile
@@ -761,15 +753,6 @@ def test_t1_f11_04_static_compilation_bytecode_check():
     """TC-T1-F11-04: Verify detector module compiles to valid bytecode."""
     import py_compile
     assert py_compile.compile("src/stages/detector.py") is not None
-
-
-def test_t1_f11_05_doctor_hardware_capacity_derivation():
-    """TC-T1-F11-05: Verify compute_optimal_concurrency derives bounded worker recommendations."""
-    snap = autotune.probe_hardware()
-    rec = autotune.compute_optimal_concurrency(snap)
-    assert "scheduler" in rec
-    assert "render" in rec
-    assert rec["scheduler"]["max_nv_decoders"] >= 0
 
 
 # ============================================================================

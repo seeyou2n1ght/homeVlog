@@ -1,13 +1,15 @@
 """Content identity and container validation for atomic render artifacts."""
 import hashlib
 import json
+import logging
 import math
 import time
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
+from src.core.identity import file_identity
 
-from src.core.identity import file_identity, processing_fingerprint
+logger = logging.getLogger("homevlog")
 
 
 def render_fingerprint(inputs, filtergraph, encoder, fps, output, audio, config):
@@ -59,8 +61,6 @@ def _window_is_continuous(container, stream, boundary: float, duration: float, *
 def _validate_checkpoint_chunk(chunk: list[float], path: Path | str, duration: float,
                                *, diagnostics: dict | None = None, container=None) -> bool:
     import av
-    import logging
-    _log = logging.getLogger("homevlog")
     details = diagnostics if diagnostics is not None else {}
     started = time.monotonic()
     borrowed = container is not None
@@ -72,20 +72,20 @@ def _validate_checkpoint_chunk(chunk: list[float], path: Path | str, duration: f
                 details["open_s"] = round(time.monotonic() - started, 6)
             details["stage"] = "checkpoint"
             if not container.streams.video:
-                _log.warning("valid_video checkpoint chunk: file %s has no video stream", path)
+                logger.warning("valid_video checkpoint chunk: file %s has no video stream", path)
                 return False
             stream = container.streams.video[0]
             for boundary in chunk:
                 details["boundary_s"] = boundary
                 if not _window_is_continuous(container, stream, boundary, duration, diagnostics=details):
-                    _log.warning("valid_video: boundary %.2fs gap or frame discontinuity in %s", boundary, path)
+                    logger.warning("valid_video: boundary %.2fs gap or frame discontinuity in %s", boundary, path)
                     return False
         return True
     except Exception as e:
         if details["stage"] == "open":
             details["open_s"] = round(time.monotonic() - started, 6)
         details.update(error_type=type(e).__name__, error=str(e), errno=getattr(e, "errno", None))
-        _log.warning("valid_video checkpoint chunk exception for %s: %s", path, e, exc_info=True)
+        logger.warning("valid_video checkpoint chunk exception for %s: %s", path, e, exc_info=True)
         return False
     finally:
         details["total_s"] = round(open_s + time.monotonic() - started, 6)
@@ -94,41 +94,39 @@ def _validate_checkpoint_chunk(chunk: list[float], path: Path | str, duration: f
 def valid_video(path, expected_duration=None, checkpoints=(), require_audio=False, *, diagnostics=None, expected_frames=None):
     """Reject empty/corrupt output, not legitimate small videos."""
     import av
-    import logging
-    _log = logging.getLogger("homevlog")
     details = diagnostics if diagnostics is not None else {}
     details.clear()
     details["stage"] = "container"
     try:
         p = Path(path)
         if not p.exists() or p.stat().st_size <= 0:
-            _log.warning("valid_video: file %s does not exist or is 0 bytes", path)
+            logger.warning("valid_video: file %s does not exist or is 0 bytes", path)
             return False
         identity = file_identity(path)
         with av.open(str(path), timeout=60.0) as container:
             if not container.streams.video:
-                _log.warning("valid_video: file %s has no video stream", path)
+                logger.warning("valid_video: file %s has no video stream", path)
                 return False
             stream = container.streams.video[0]
             if expected_frames is not None and stream.frames != expected_frames:
                 details.update(stage="frame_count", expected_frames=expected_frames, actual_frames=stream.frames)
-                _log.warning("BATCH_FRAME_COUNT_MISMATCH %s planned=%d actual=%d", p.name, expected_frames, stream.frames,
-                             extra={"subsystem": "render", "reason": "BATCH_FRAME_COUNT_MISMATCH",
-                                    "expected_frames": expected_frames, "actual_frames": stream.frames, "batch": p.name})
+                logger.warning("BATCH_FRAME_COUNT_MISMATCH %s planned=%d actual=%d", p.name, expected_frames, stream.frames,
+                               extra={"subsystem": "render", "reason": "BATCH_FRAME_COUNT_MISMATCH",
+                                      "expected_frames": expected_frames, "actual_frames": stream.frames, "batch": p.name})
                 return False
             container_duration = float(container.duration or 0) / av.time_base
             duration = (float(stream.duration * stream.time_base) if stream.duration else container_duration)
             if duration <= 0:
-                _log.warning("valid_video: file %s has invalid duration %.3fs", path, duration)
+                logger.warning("valid_video: file %s has invalid duration %.3fs", path, duration)
                 return False
             details["duration"] = round(duration, 6)
             try:
                 first_frame = next(container.decode(stream), None)
                 if first_frame is None:
-                    _log.warning("valid_video: file %s could not decode first frame", path)
+                    logger.warning("valid_video: file %s could not decode first frame", path)
                     return False
             except Exception as dec_err:
-                _log.warning("valid_video: file %s decode error: %s", path, dec_err)
+                logger.warning("valid_video: file %s decode error: %s", path, dec_err)
                 return False
 
             frame_step = 1 / float(stream.average_rate or 20)
@@ -139,18 +137,18 @@ def valid_video(path, expected_duration=None, checkpoints=(), require_audio=Fals
                 audio_duration = (float(audio.duration * audio.time_base)
                                   if audio.duration else container_duration)
             elif require_audio:
-                _log.warning("valid_video: file %s has no audio stream", path)
+                logger.warning("valid_video: file %s has no audio stream", path)
                 return False
             if audio_duration is not None:
                 av_diff = abs(audio_duration - duration)
                 if av_diff > tolerance and not math.isclose(av_diff, tolerance, rel_tol=0, abs_tol=1e-9):
-                    _log.warning("valid_video: file %s A/V duration mismatch %.3fs", path, av_diff)
+                    logger.warning("valid_video: file %s A/V duration mismatch %.3fs", path, av_diff)
                     return False
             if expected_duration is not None:
                 tol = tolerance
                 diff = abs(duration - expected_duration)
                 if diff > tol and not math.isclose(diff, tol, rel_tol=0, abs_tol=1e-9):
-                    _log.warning(
+                    logger.warning(
                         "valid_video: file %s duration mismatch: actual=%.3fs, expected=%.3fs (diff=%.3fs > tol=%.3fs)",
                         path, duration, expected_duration, diff, tol,
                     )
@@ -183,7 +181,7 @@ def valid_video(path, expected_duration=None, checkpoints=(), require_audio=Fals
                             except Exception as e:
                                 info.update(error_type=type(e).__name__, error=str(e), errno=getattr(e, "errno", None))
                                 failed.append(info)
-                                _log.warning("valid_video checkpoint open exception for %s: %s", path, e, exc_info=True)
+                                logger.warning("valid_video checkpoint open exception for %s: %s", path, e, exc_info=True)
                             finally:
                                 info["open_s"] = round(time.monotonic() - started, 6)
                             if failed:
@@ -207,7 +205,7 @@ def valid_video(path, expected_duration=None, checkpoints=(), require_audio=Fals
                         if file_identity(path) != identity:
                             details["stage"] = "file_changed"
                             return False
-                        _log.warning("parallel checkpoint open failed; rechecking every boundary on the initial container: %s", path)
+                        logger.warning("parallel checkpoint open failed; rechecking every boundary on the initial container: %s", path)
                         details["checkpoint_fallback"] = "serial_initial_container"
                         details["stage"] = "checkpoint"
                         for boundary in sorted(checkpoints_list):
@@ -224,7 +222,7 @@ def valid_video(path, expected_duration=None, checkpoints=(), require_audio=Fals
             return valid
     except Exception as e:
         details.update(error_type=type(e).__name__, error=str(e), errno=getattr(e, "errno", None))
-        _log.warning("valid_video: file %s validation exception: %s", path, e, exc_info=True)
+        logger.warning("valid_video: file %s validation exception: %s", path, e, exc_info=True)
         return False
 
 

@@ -205,28 +205,6 @@ class Monitor:
                 int(gpu0["avg_load"]), int(gpu0["avg_enc"]), int(gpu0["avg_dec"]), gpu0["peak_mem_mb"],
             )
 
-    def summary(self) -> str:
-        with self._active_lock:
-            stages = list(self._stages)
-            
-        lines = ["--- Monitor Summary ---"]
-        total = 0.0
-        for s in stages:
-            if s.include_in_total:
-                total += s.duration
-            parts = [
-                f"  [{s.name}] {s.duration:.1f}s  cpu={s.avg_cpu:.1f}%  ram={s.avg_ram:.1f}%"
-            ]
-            for i in range(self._num_gpus):
-                g = s.gpu_summary(i)
-                parts.append(
-                    f"  gpu{i}: load={g['avg_load']:.0f}% enc={g['avg_enc']:.0f}% "
-                    f"dec={g['avg_dec']:.0f}% mem_peak={g['peak_mem_mb']}MB"
-                )
-            lines.append(" | ".join(parts))
-        lines.append(f"  TOTAL: {total:.1f}s")
-        return "\n".join(lines)
-
     def stages_data(self) -> list[dict]:
         """Return structured stage data for JSON serialization."""
         with self._active_lock:

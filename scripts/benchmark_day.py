@@ -6,7 +6,6 @@ Run hardware measurements sequentially. A completed run is not an A/B gain.
 """
 import argparse
 from datetime import datetime
-from inspect import signature
 import json
 import logging
 from pathlib import Path
@@ -115,14 +114,11 @@ def main():
             for name, path in replacements.items():
                 if hasattr(module, name):
                     setattr(module, name, path)
-    if "prepare" in signature(core.load_config).parameters:
-        from src.hardware.autotune import apply_auto_tune
+    try:
         from src.hardware.lifecycle import cleanup_resources
-        config = core.load_config(config_path, prepare=apply_auto_tune)
-    else:
-        # Older frozen snapshots own any automatic tuning inside their loader.
+    except ImportError:
         from src.core.utils import cleanup_resources
-        config = core.load_config(config_path)
+    config = core.load_config(config_path)
     from src.core.profiles import resolve_camera_config
     effective = resolve_camera_config(config, cam_index=camera, filepath=tasks[0]["filepath"])
     if effective != workload["historical_effective_config"]:

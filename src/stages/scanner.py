@@ -8,17 +8,21 @@ from pathlib import Path
 
 from src.core.database import VlogDatabase
 from src.core.config import load_config
-from src.core.identity import (
-    FILENAME_RE,
-    CAMERA_DIR_RE,
-    camera_key,
-    parse_camera_dir,
-    parse_filename,
-    ts_to_unix,
-)
+from src.core.identity import parse_camera_dir, parse_filename
 
 logger = logging.getLogger("homevlog")
 SCAN_BATCH_SIZE = 256
+
+
+def _lookup_camera_alias(mac: str | None, config: dict) -> str | None:
+    if not mac:
+        return None
+    raw = (config.get("cameras", {}) or {}).get(mac)
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return str(raw.get("alias") or raw.get("name") or raw.get("profile") or mac)
+    return str(raw)
 
 
 def resolve_camera_identity(dir_path: str, cam_index: int = 0, config: dict | None = None) -> tuple[str, str]:
@@ -32,17 +36,10 @@ def resolve_camera_identity(dir_path: str, cam_index: int = 0, config: dict | No
     """
     if config is None:
         config = load_config()
-    cam_info = parse_camera_dir(dir_path)
-    mac = cam_info.get("mac")
-    aliases = config.get("cameras", {}) or {}
-
+    mac = parse_camera_dir(dir_path).get("mac")
     if mac:
-        if mac in aliases:
-            raw_alias = aliases[mac]
-            if isinstance(raw_alias, dict):
-                alias = raw_alias.get("alias") or raw_alias.get("name") or raw_alias.get("profile") or mac
-            else:
-                alias = str(raw_alias)
+        alias = _lookup_camera_alias(mac, config)
+        if alias is not None:
             return f"{alias} ({mac})", alias
         return f"{mac} (Cam {cam_index})", mac
 
@@ -64,11 +61,9 @@ def resolve_camera_ui_name(dir_path: str | Path | None = None, cam_index: int = 
     if not mac and dir_str:
         match = re.search(r"(?<![A-Fa-f0-9])[A-Fa-f0-9]{12}(?![A-Fa-f0-9])", Path(dir_str).name)
         mac = match.group().upper() if match else None
-    alias_raw = (config.get("cameras", {}) or {}).get(mac) if mac else None
-    if alias_raw:
-        if isinstance(alias_raw, dict):
-            return str(alias_raw.get("alias") or alias_raw.get("name") or alias_raw.get("profile") or mac)
-        return str(alias_raw)
+    alias = _lookup_camera_alias(mac, config)
+    if alias is not None:
+        return alias
     if info.get("cam_id") is not None:
         return f"摄像头 {info['cam_id']}"
     if mac:
@@ -220,7 +215,7 @@ def scan_directory(
                                     continue
 
                                 # Stabilize check: only for files near the freeze boundary.
-                                if freeze_minutes > 0 and age_min < freeze_minutes + 5:
+                                if age_min < freeze_minutes + 5:
                                     time.sleep(stabilize_wait)
                                     try:
                                         stat2 = os.stat(entry.path)

@@ -7,12 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from src.core.database import VlogDatabase, is_skipped_source
+from src.core.database import is_skipped_source
 from src.algorithms.segment import (
     ACTIVE_STATES,
     Segment,
     SegmentState,
-    merge_cross_file,
     split_segments_at_file_boundaries,
 )
 from src.core.config import load_config
@@ -410,7 +409,6 @@ def build_retimed_audio(input_label, output_label, source_start, source_duration
 
 def build_timecode_drawtext_filter(
     start_unix: float,
-    speed_factor: float = 1.0,
     font_size: int = 24,
     font_color: str = "white",
     font_file: str | None = None,
@@ -448,17 +446,6 @@ def _format_srt_timestamp(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
 
 
-def _format_ass_timestamp(seconds: float) -> str:
-    total_cs = int(round(seconds * 100))
-    hrs = total_cs // 360000
-    total_cs %= 360000
-    mins = total_cs // 6000
-    total_cs %= 6000
-    secs = total_cs // 100
-    cs = total_cs % 100
-    return f"{hrs:d}:{mins:02d}:{secs:02d}.{cs:02d}"
-
-
 def generate_timecode_subtitles(
     timeline: list[TimelineSegment],
     rows: list[dict] | None = None,
@@ -467,39 +454,18 @@ def generate_timecode_subtitles(
     format_type: str = "srt",
     config: dict | None = None,
 ) -> str:
-    """
-    Generate an SRT/ASS subtitle string mapping presentation timestamps
-    to real-world surveillance wall-clock timestamps (YYYY-MM-DD HH:MM:SS).
-    """
+    """Generate an SRT subtitle string mapping presentation timestamps to wall-clock time."""
     if not timeline:
         return ""
-
-    import re
+    _ = format_type
     rows_dict = {r["filepath"]: r for r in (rows or [])}
     day_start_unix = ts_to_unix(base_date + "000000")
 
-    # 展示时长计划与渲染滤镜图严格同源，含 speed ramping 非线性映射
     plans = compute_display_plans(timeline, **display_plan_options(load_config() if config is None else config))
 
-    is_ass = format_type.lower() in ("ass", "ssa")
     entries = []
     entry_idx = 1
     cur_out_time = 0.0
-
-    if is_ass:
-        entries.extend([
-            "[Script Info]",
-            "ScriptType: v4.00+",
-            "PlayResX: 1920",
-            "PlayResY: 1080",
-            "",
-            "[V4+ Styles]",
-            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-            "Style: Default,Arial,32,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,9,30,30,30,1",
-            "",
-            "[Events]",
-            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-        ])
 
     for seg, (seg_disp_dur, ramp_info) in zip(timeline, plans):
         row = rows_dict.get(seg.filepath)
@@ -507,10 +473,7 @@ def generate_timecode_subtitles(
             file_start_unix = ts_to_unix(row["file_start_time"])
         else:
             m = re.search(r"\d{2}_(\d{14})_\d{14}", seg.filepath)
-            if m:
-                file_start_unix = ts_to_unix(m.group(1))
-            else:
-                file_start_unix = day_start_unix
+            file_start_unix = ts_to_unix(m.group(1)) if m else day_start_unix
 
         seg_wall_start = file_start_unix + seg.start_in_file
         seg_src_dur = seg.end_in_file - seg.start_in_file
@@ -524,18 +487,9 @@ def generate_timecode_subtitles(
                 continue
 
             src_offset = src_offset_at_display(d0, seg_src_dur, seg_disp_dur, ramp_info)
-            wall_unix = seg_wall_start + src_offset
-            wall_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(wall_unix))
-
-            if is_ass:
-                t0_str = _format_ass_timestamp(t0)
-                t1_str = _format_ass_timestamp(t1)
-                entries.append(f"Dialogue: 0,{t0_str},{t1_str},Default,,0,0,0,,{wall_str}")
-            else:
-                t0_str = _format_srt_timestamp(t0)
-                t1_str = _format_srt_timestamp(t1)
-                entries.append(f"{entry_idx}\n{t0_str} --> {t1_str}\n{wall_str}\n")
-                entry_idx += 1
+            wall_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(seg_wall_start + src_offset))
+            entries.append(f"{entry_idx}\n{_format_srt_timestamp(t0)} --> {_format_srt_timestamp(t1)}\n{wall_str}\n")
+            entry_idx += 1
 
         cur_out_time += seg_disp_dur
 
@@ -666,150 +620,72 @@ def build_timeline_from_rows(
     date: str,
     target_files: set[str] | list[str] | None = None,
     config: dict | None = None,
-    resolve_presence: bool = True,
+    resolve_presence: bool = False,
 ) -> list[TimelineSegment]:
-    """
-    基于给定的数据库任务行集合构建时间轴片段，支持按 target_files 精准局部过滤。
-    """
-    rows = [
-        row for row in rows
-        if not is_skipped_source(row)
-    ]
+    """基于给定的数据库任务行集合按单文件确定性构建时间轴片段，支持按 target_files 局部过滤。"""
+    _ = resolve_presence
+    rows = [row for row in rows if not is_skipped_source(row)]
     if config is None:
         config = load_config()
-
-    if not resolve_presence and target_files is not None:
+    if target_files is not None:
         targets = set(target_files)
         rows = [row for row in rows if row["filepath"] in targets]
-    if not resolve_presence and len(rows) > 1:
+    if len(rows) > 1:
         timeline = []
         for row in sorted(rows, key=lambda r: r["file_start_time"]):
-            timeline.extend(build_timeline_from_rows([row], date, config=config, resolve_presence=False))
+            timeline.extend(build_timeline_from_rows([row], date, config=config))
         indices = {fp: i for i, fp in enumerate(dict.fromkeys(s.filepath for s in timeline))}
         for segment in timeline:
             segment.input_index = indices[segment.filepath]
         return timeline
-    day_start = ts_to_unix(date + "000000")
 
+    day_start = ts_to_unix(date + "000000")
     all_segments: list[Segment] = []
     files_meta: list[dict] = []
     for row in rows:
         file_start_unix = ts_to_unix(row["file_start_time"])
         file_end_unix = ts_to_unix(row["file_end_time"])
-        day_offset = max(file_start_unix - day_start, 0.0)
+        file_offset = max(file_start_unix - day_start, 0.0)
         file_dur = (
             float(row["file_duration"])
             if (row.get("file_duration") is not None and float(row["file_duration"]) > 0)
             else max(file_end_unix - file_start_unix, 0.0)
         )
-        file_offset = day_offset
-
         segs, should_emit_static = _parse_row_segments(row, file_offset)
-        if not segs:
-            file_end_offset = file_offset + file_dur
-            files_meta.append({
-                "filepath": row["filepath"],
-                "file_start_offset": file_offset,
-                "file_end_offset": file_end_offset,
-                "duration": file_dur,
-            })
-            if should_emit_static:
-                all_segments.append(Segment(
-                    start_time=file_offset, end_time=file_end_offset,
-                    state="STATIC",
-                    source_file=row["filepath"],
-                    file_start_offset=file_offset,
-                ))
-        else:
+        if segs:
             if segs[0].file_start_offset is not None and segs[0].file_start_offset >= 0:
                 file_offset = segs[0].file_start_offset
             if file_dur <= 0:
                 file_dur = max(s.end_time for s in segs) - file_offset
-            file_end_offset = file_offset + file_dur
-            files_meta.append({
-                "filepath": row["filepath"],
-                "file_start_offset": file_offset,
-                "file_end_offset": file_end_offset,
-                "duration": file_dur,
-            })
             for s in segs:
                 s.source_file = row["filepath"]
             all_segments.extend(segs)
+        elif should_emit_static:
+            all_segments.append(Segment(
+                start_time=file_offset, end_time=file_offset + file_dur,
+                state="STATIC", source_file=row["filepath"], file_start_offset=file_offset,
+            ))
+        files_meta.append({
+            "filepath": row["filepath"],
+            "file_start_offset": file_offset,
+            "file_end_offset": file_offset + file_dur,
+            "duration": file_dur,
+        })
 
     all_segments.sort(key=lambda s: s.start_time)
-    seg_cfg = config.get("segment", {})
-    gap_tolerance = seg_cfg.get("gap_tolerance", 1.5)
-    # Analysis owns event boundaries. A second duration filter here can erase
-    # protected short actions/audio at file edges after temporal refinement.
-    filtered = merge_cross_file(all_segments, gap_tolerance) if resolve_presence else all_segments
-
-    from src.algorithms.segment import resolve_presence_segments
-    presence_cfg = config.get("presence", {})
-    presence_gap = float(presence_cfg.get("max_presence_gap_s", 180.0))
-    presence_conf = float(presence_cfg.get("person_conf_threshold", 0.25))
-    night_enabled = bool(presence_cfg.get("night_stationary_enabled", True))
-    night_hours = tuple(presence_cfg.get("night_hours", [23, 7]))
-    stationary_energy_max = float(presence_cfg.get("stationary_energy_max", 2.5))
-    min_stationary_duration_s = float(presence_cfg.get("min_stationary_duration_s", 180.0))
-    if resolve_presence and presence_cfg.get("enabled", True):
-        filtered = resolve_presence_segments(
-            filtered,
-            max_presence_gap_s=presence_gap,
-            person_conf_threshold=presence_conf,
-            night_stationary_enabled=night_enabled,
-            night_hours=night_hours,
-            stationary_energy_max=stationary_energy_max,
-            min_stationary_duration_s=min_stationary_duration_s,
-        )
-
-    # 长静止段宏观折叠（Macro-collapsing）：夜间/长时间无人静止段下采样，避免生成无意义长视频
-    macro_collapse_enabled = seg_cfg.get("macro_collapse_static", True)
-    if macro_collapse_enabled:
-        collapsed_filtered = []
-        for s in filtered:
-            if s.state == "STATIC":
-                overlapping = [
-                    fm for fm in files_meta 
-                    if fm["file_end_offset"] > s.start_time and fm["file_start_offset"] < s.end_time
-                ]
-                if len(overlapping) > 3:
-                    step = max(2, len(overlapping) // 4)
-                    selected_indices = set([0, len(overlapping) - 1] + list(range(0, len(overlapping), step)))
-                    for idx, fm in enumerate(overlapping):
-                        if idx in selected_indices:
-                            st = max(s.start_time, fm["file_start_offset"])
-                            et = min(s.end_time, fm["file_end_offset"])
-                            if et > st:
-                                collapsed_filtered.append(Segment(
-                                    start_time=st, end_time=et, state="STATIC",
-                                    source_file=fm["filepath"], file_start_offset=fm["file_start_offset"]
-                                ))
-                    continue
-            collapsed_filtered.append(s)
-        filtered = collapsed_filtered
-
-    # 严格按物理文件边界切分，防止跨文件批次渲染时超出物理文件时长
-    split_segs = split_segments_at_file_boundaries(filtered, files_meta)
-
-    # 若指定 target_files，则快速局部过滤出目标文件的切片
-    target_set = set(target_files) if target_files is not None else None
-    if target_set is not None:
-        split_segs = [s for s in split_segs if s.source_file in target_set]
-
+    split_segs = split_segments_at_file_boundaries(all_segments, files_meta)
     unique_files = list(dict.fromkeys(s.source_file for s in split_segs))
     file_to_idx = {f: i for i, f in enumerate(unique_files)}
 
     timeline: list[TimelineSegment] = []
     for s in split_segs:
-        idx = file_to_idx[s.source_file]
-        file_start = s.file_start_offset
-        start_in_file = max(s.start_time - file_start, 0.0)
-        end_in_file = s.end_time - file_start
+        start_in_file = max(s.start_time - s.file_start_offset, 0.0)
+        end_in_file = s.end_time - s.file_start_offset
         if end_in_file <= start_in_file:
             continue
         timeline.append(TimelineSegment(
             filepath=s.source_file,
-            input_index=idx,
+            input_index=file_to_idx[s.source_file],
             start_in_file=start_in_file,
             end_in_file=end_in_file,
             state=s.state,
@@ -817,35 +693,7 @@ def build_timeline_from_rows(
             max_energy=s.max_energy,
             avg_confidence=s.avg_confidence,
         ))
-
-    return normalize_file_timeline(timeline) if not resolve_presence else timeline
-
-
-def build_timeline(db: VlogDatabase, date: str, cam_index: int) -> list[TimelineSegment]:
-    config = load_config()
-    rows = db.get_all_file_tasks_for_date(date, cam_index)
-    try:
-        segments_list = db.get_all_segments_for_date(date, cam_index)
-        segs_by_file_id: dict[int, list[dict]] = {}
-        for s in segments_list:
-            segs_by_file_id.setdefault(s["file_id"], []).append(s)
-        for r in rows:
-            if r["id"] in segs_by_file_id:
-                r["segments"] = segs_by_file_id[r["id"]]
-    except Exception as e:
-        logger.debug(f"Could not load relational segments: {e}")
-
-    timeline = build_timeline_from_rows(rows, date, config=config)
-    try:
-        if hasattr(db, "sync_timeline_segments"):
-            db.sync_timeline_segments(date, cam_index, timeline)
-    except Exception as e:
-        logger.debug("Could not sync timeline segments to DB: %s", e)
-    logger.debug(
-        "timeline for %s cam%d: %d segments",
-        date, cam_index, len(timeline),
-    )
-    return timeline
+    return normalize_file_timeline(timeline)
 
 
 
@@ -904,21 +752,6 @@ def _single_pass_dense_video(timeline, source_timeline, display_plans, scale_par
     return scale_parts[:2] + [video]
 
 
-@dataclass(frozen=True)
-class GroupedAudioPlan:
-    """Original per-segment DSP, bounded groups, and one terminal sample clock."""
-    video_filter: str
-    groups: tuple[tuple[str, int], ...]
-    final_filter: str
-    sample_rate: int
-    samples: int
-
-
-# Deliberately narrower than a general break-even rule: only the high-complexity
-# cohort, with a hard mono PCM ceiling. Smaller graphs keep the ordinary path.
-GROUPED_AUDIO_MIN_SEGMENTS = 180
-GROUPED_AUDIO_SEGMENTS = 48
-GROUPED_AUDIO_MAX_BYTES = 256 * 1024**2
 HIERARCHICAL_AUDIO_GROUP_SIZE = 24
 
 
@@ -1015,7 +848,6 @@ def build_concat_filter(
     min_static_display_duration: float = 1.5,
     max_static_display_duration: float | None = None,
     audio_sample_rate: int = 48000,
-    gap_tolerance: float = 0.5,
     scale_mode: str = "cpu",
     speed_ramping: bool | None = None,
     ramp_duration_s: float | None = None,
@@ -1025,26 +857,15 @@ def build_concat_filter(
     timecode_font_color: str = "white",
     base_date: str | None = None,
     preselected_static: bool = False,
-    concat_demuxer: bool = False,
     simple_dynamic: bool = False,
-    sparse_mixed: bool = False,
-    static_sample_window_s: float = 0.25,
     audio_input_offset: int = 0,
     audio_input_index_override: int | None = None,
     sparse_inputs: set[int] | None = None,
     source_timeline: list[TimelineSegment] | None = None,
     config: dict | None = None,
-    audio_groups_out: list[GroupedAudioPlan] | None = None,
 ) -> str:
-    """
-    Build a complex FFmpeg filtergraph string for the entire timeline.
-    Supports:
-    - Non-linear speed ramping across static/dynamic transition zones.
-    - Audio linear cross-fading (afade in/out) on dynamic boundaries.
-    - Real-world surveillance wall-clock timecode OSD overlay (drawtext).
-    """
+    """Build a complex FFmpeg filtergraph string for the entire timeline."""
     kf_interval = max(static_keyframe_interval, 1.0)
-
     tmp_cfg = config
     if tmp_cfg is None:
         try:
@@ -1054,30 +875,19 @@ def build_concat_filter(
 
     render_cfg = tmp_cfg.get("render", {})
     seg_cfg = tmp_cfg.get("segment", {})
-
-    if speed_ramping is None:
-        speed_ramping = False
+    speed_ramping = bool(speed_ramping) if speed_ramping is not None else False
     if ramp_duration_s is None:
         ramp_duration_s = float(render_cfg.get("ramp_duration_s", seg_cfg.get("ramp_duration_s", 1.0)))
     if audio_fade_duration_s is None:
         audio_fade_duration_s = float(render_cfg.get("audio_fade_duration_s", seg_cfg.get("audio_fade_duration_s", 0.15)))
-    if timecode_osd is None:
-        timecode_osd = False
+    timecode_osd = bool(timecode_osd) if timecode_osd is not None else False
 
-    if scale_mode == "cuda":
-        scale_core = f"hwupload_cuda,scale_cuda={output_width}:{output_height},hwdownload,format=nv12"
-    elif scale_mode == "cuda_passthrough":
+    if scale_mode == "cuda_passthrough":
         scale_core = f"scale_cuda={output_width}:{output_height},hwdownload,format=nv12"
     elif scale_mode == "qsv":
         scale_core = f"scale_qsv=w={output_width}:h={output_height},hwdownload,format=nv12"
-    elif scale_mode == "skip":
-        scale_core = "null"
     else:
         scale_core = f"scale={output_width}:{output_height}"
-    # A virtual concat input already contains only the source ranges that must
-    # be rendered.  Keep its sparse static timestamps intact until the
-    # per-segment speed transform; an early fps filter would expand the gaps
-    # back to full-frame video and erase the decode saving.
     scale_filter = scale_core if preselected_static else f"{scale_core},fps={output_fps}"
 
     if simple_dynamic and not timecode_osd and len(timeline) == 1 and timeline[0].state in ("DYNAMIC", "DYNAMIC_AUDIO"):
@@ -1102,347 +912,178 @@ def build_concat_filter(
             audio = f"anullsrc=r={audio_sample_rate}:cl=mono:d={dur:.9f}[a]"
         return f"{video};{audio}"
 
-
-    # --- Step 1: Count segments per input file ---
     segs_per_file: dict[int, int] = {}
     input_files: dict[int, str] = {}
+    segs_by_file: dict[int, list[TimelineSegment]] = {}
     for seg in timeline:
         segs_per_file[seg.input_index] = segs_per_file.get(seg.input_index, 0) + 1
         input_files[seg.input_index] = seg.filepath
-
-    input_has_audio: dict[int, bool] = {}
-    for idx, filepath in input_files.items():
-        row = next((r for r in rows if r["filepath"] == filepath), None)
-        if row and row.get("has_audio") is not None:
-            input_has_audio[idx] = bool(row["has_audio"])
-        else:
-            input_has_audio[idx] = False
-
-    # --- Step 2: Per-file scale (once per input) ---
-    # 静态段关键帧抽取快路径 (hybrid_keyframe 的真实含义):
-    # 当某输入文件在本批次内全部为 STATIC 段且各段时长 >= 2*kf_interval 时，
-    # 在解码侧以 select 按 kf_interval 抽帧，置于 scale/hwdownload 之前——
-    # 仅被选中的帧进入缩放与显存回下载，消除静态段全帧解码的渲染瓶颈。
-    # 混合文件按区间分支；短静态段维持全帧链，保证 trim 区间必有帧可用。
-    segs_by_file: dict[int, list[TimelineSegment]] = {}
-    for seg in timeline:
         segs_by_file.setdefault(seg.input_index, []).append(seg)
+
+    rows_dict = {r["filepath"]: r for r in (rows or [])}
+    input_has_audio = {idx: bool((rows_dict.get(fp) or {}).get("has_audio")) for idx, fp in input_files.items()}
 
     scale_parts: list[str] = []
     file_split_labels: dict[int, list[str]] = {}
     file_split_counter: dict[int, int] = {}
     n_keyframe_fast = 0
-
     sparse_input_set = set(sparse_inputs or ())
 
     for idx in sorted(segs_per_file):
         n_segs = segs_per_file[idx]
-        file_segs = segs_by_file.get(idx, [])
+        file_segs = segs_by_file[idx]
         all_static = all(s.state == "STATIC" for s in file_segs)
         min_src_dur = min((s.end_in_file - s.start_in_file) for s in file_segs) if file_segs else 0.0
         is_sparse_input = idx in sparse_input_set
         use_kf_fastpath = (
-            not preselected_static
-            and not is_sparse_input
+            not preselected_static and not is_sparse_input
             and render_cfg.get("static_mode") != "continuous"
-            and all_static
-            and min_src_dur >= 2.0 * kf_interval
+            and all_static and min_src_dur >= 2.0 * kf_interval
         )
-        has_dynamic = any(s.state in ACTIVE_STATES for s in file_segs)
-        has_static = any(s.state == "STATIC" for s in file_segs)
-        use_sparse_mixed = sparse_mixed and not is_sparse_input and has_dynamic and has_static
-
         input_v = f"[{idx}:v]"
-
-        if use_sparse_mixed:
-            sample_half = max(0.04, float(static_sample_window_s) * 0.5)
-            raw_intervals: list[tuple[float, float]] = []
-            for file_seg in file_segs:
-                if file_seg.state in ACTIVE_STATES:
-                    s = max(0.0, file_seg.start_in_file - 0.05)
-                    e = file_seg.end_in_file + 0.05
-                else:
-                    midpoint = (file_seg.start_in_file + file_seg.end_in_file) * 0.5
-
-                    s = max(file_seg.start_in_file, midpoint - sample_half)
-                    e = min(file_seg.end_in_file, midpoint + sample_half)
-                if e > s:
-                    raw_intervals.append((s, e))
-            raw_intervals.sort(key=lambda x: x[0])
-
-            merged_intervals: list[tuple[float, float]] = []
-            for s, e in raw_intervals:
-                if merged_intervals and s <= merged_intervals[-1][1] + 1.0:
-                    merged_intervals[-1] = (merged_intervals[-1][0], max(merged_intervals[-1][1], e))
-                else:
-                    merged_intervals.append((s, e))
-
-            # 当碎片区间过多时(>30)，跳帧开销超越线性解码且易导致 FFmpeg 表达式解析爆栈，安全降级为常规全帧解码
-            if len(merged_intervals) > 30:
-                logger.info(
-                    "sparse_mixed: %d intervals on file %d exceeds safety limit, fallback to continuous decode",
-                    len(merged_intervals), idx,
-                )
-                if scale_filter is not None:
-                    scale_parts.append(f"{input_v}{scale_filter}[scaled_{idx}]")
-                else:
-                    scale_parts.append(f"{input_v}null[skip_{idx}]")
-            else:
-                keep_terms = [f"between(t\\,{s:.3f}\\,{e:.3f})" for s, e in merged_intervals]
-                def _balance_add(terms: list[str]) -> str:
-                    if len(terms) == 1:
-                        return terms[0]
-                    mid = len(terms) // 2
-                    return f"({_balance_add(terms[:mid])}+{_balance_add(terms[mid:])})"
-                select_expr = _balance_add(keep_terms)
-                scale_parts.append(f"{input_v}select='{select_expr}',{scale_core}[scaled_{idx}]")
-        elif use_kf_fastpath:
-            # 快路径剥离文件链尾部 fps：稀疏关键帧直接进入段级 trim/setpts，
-            # 段级 fps 过滤器负责将每帧铺陈为 keyframe_display_duration 时长
+        if use_kf_fastpath:
             sel = f"select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,{kf_interval:.1f})'"
             scale_parts.append(f"{input_v}{sel},{scale_core}[scaled_{idx}]")
             n_keyframe_fast += 1
         elif is_sparse_input:
-            # Night-sparse keyframe stream: preserve sparse PTS until per-segment retiming and fps expansion.
             scale_parts.append(f"{input_v}{scale_core}[scaled_{idx}]")
-        elif scale_filter is not None:
-            scale_parts.append(f"{input_v}{scale_filter}[scaled_{idx}]")
         else:
-            scale_parts.append(f"{input_v}null[skip_{idx}]")
-        base_label = f"scaled_{idx}" if (scale_filter is not None or use_kf_fastpath or is_sparse_input) else f"skip_{idx}"
-        # A final trim can be empty when the camera stops just before its nominal end.
-        # Pad before splitting so every planned slice can still see the last frame.
+            scale_parts.append(f"{input_v}{scale_filter}[scaled_{idx}]")
         source_end = max(seg.end_in_file for seg in file_segs)
-        scale_parts.append(
-            f"[{base_label}]tpad=stop_mode=clone:stop_duration={source_end:.3f}[padded_{idx}]"
-        )
+        scale_parts.append(f"[scaled_{idx}]tpad=stop_mode=clone:stop_duration={source_end:.3f}[padded_{idx}]")
         base_label = f"padded_{idx}"
-
         if n_segs > 1:
             out_labels = [f"[s{idx}_{k}]" for k in range(n_segs)]
             scale_parts.append(f"[{base_label}]split={n_segs}{''.join(out_labels)}")
             file_split_labels[idx] = [lbl.strip("[]") for lbl in out_labels]
         else:
             file_split_labels[idx] = [base_label]
-
         file_split_counter[idx] = 0
 
     if n_keyframe_fast:
-        logger.info(
-            "keyframe fast-path: %d/%d input files use select-based static extraction (kf=%.0fs)",
-            n_keyframe_fast, len(segs_per_file), kf_interval,
-        )
+        logger.info("keyframe fast-path: %d/%d input files use select-based static extraction (kf=%.0fs)",
+                    n_keyframe_fast, len(segs_per_file), kf_interval)
 
-    # --- Step 3: Per-segment trim from scaled/split stream ---
-    # 展示时长计划与字幕墙钟映射共用同一来源，杜绝两套时长计算漂移
     source_timeline = source_timeline or timeline
     if len(source_timeline) != len(timeline):
         raise ValueError("source_timeline must align one-to-one with render timeline")
-    presence_cfg = tmp_cfg.get("presence", {})
-    micro_cfg = tmp_cfg.get("micro_motion", {})
-    display_plans = compute_display_plans(
-        source_timeline,
+    plan_opts = display_plan_options(tmp_cfg)
+    plan_opts.update(
         static_keyframe_interval=static_keyframe_interval,
         keyframe_display_duration=keyframe_display_duration,
         min_static_display_duration=min_static_display_duration,
         max_static_display_duration=max_static_display_duration,
-        speed_ramping=bool(speed_ramping),
+        speed_ramping=speed_ramping,
         ramp_duration_s=ramp_duration_s,
-        presence_speed_factor=float(presence_cfg.get("speed_factor", 4.0)),
-        night_stationary_speed_factor=float(presence_cfg.get("night_speed_factor", 16.0)),
-        micro_motion_cruise_speed=float(micro_cfg.get("cruise_speed", 16.0)),
-        adaptive_stationary_speed=bool(seg_cfg.get("adaptive_stationary_speed", False)),
         output_fps=output_fps,
     )
-
+    display_plans = compute_display_plans(source_timeline, **plan_opts)
 
     parts_v: list[str] = []
     parts_a: list[str] = []
     used_audio_indices: set[int] = set()
-    seg_count = 0
 
-    rows_dict = {r["filepath"]: r for r in (rows or [])}
-
-    for i, seg in enumerate(timeline):
+    for seg_count, seg in enumerate(timeline):
         idx = seg.input_index
         audio_idx = audio_input_index_override if audio_input_index_override is not None else (idx + audio_input_offset)
         if input_has_audio.get(idx, False):
             used_audio_indices.add(audio_idx)
-        s = seg.start_in_file
-        e = seg.end_in_file
-        # Dense input has already been resampled to output_fps. FFmpeg rounds
-        # trim endpoints onto that clock: a sub-frame span can round to an empty
-        # interval (e.g. 325.700..325.724 at 20 fps). Keep one source frame for
-        # the display plan's minimum one-frame slot; audio/source mapping stays
-        # on the original interval. Padding before split covers physical EOF.
+        s, e = seg.start_in_file, seg.end_in_file
         video_end = (
             max(e, s + 1 / output_fps)
-            if (not preselected_static and idx not in sparse_input_set and seg.state in ACTIVE_STATES)
+            if (not preselected_static and idx not in sparse_input_set)
             else e
         )
-        source_seg = source_timeline[i]
-        source_s = source_seg.start_in_file
-        source_e = source_seg.end_in_file
+        source_seg = source_timeline[seg_count]
+        source_s, source_e = source_seg.start_in_file, source_seg.end_in_file
         dur = source_e - source_s
-
         is_dynamic = seg.state in ("DYNAMIC", "DYNAMIC_AUDIO")
-
         src_k = file_split_counter[idx]
         src_label = file_split_labels[idx][src_k]
         file_split_counter[idx] = src_k + 1
 
-        # Timecode OSD filter if enabled
         osd_filter_str = ""
         if timecode_osd:
             row = rows_dict.get(seg.filepath)
-            file_start_unix = 0.0
-            if row and row.get("file_start_time"):
-                file_start_unix = ts_to_unix(row["file_start_time"])
-            elif base_date:
-                file_start_unix = ts_to_unix(base_date + "000000")
-            # drawtext sees the input PTS before segment retiming, including
-            # the trim start on both native and virtual input clocks.
-            input_origin_unix = file_start_unix + source_s - s
+            file_start_unix = (
+                ts_to_unix(row["file_start_time"]) if (row and row.get("file_start_time"))
+                else (ts_to_unix(base_date + "000000") if base_date else 0.0)
+            )
             default_font = "C:/Windows/Fonts/arial.ttf" if (os.name == "nt" and Path("C:/Windows/Fonts/arial.ttf").exists()) else None
-            osd_filter = build_timecode_drawtext_filter(
-                start_unix=input_origin_unix,
-                font_size=timecode_font_size,
-                font_color=timecode_font_color,
-                font_file=default_font,
+            osd_filter_str = "," + build_timecode_drawtext_filter(
+                start_unix=file_start_unix + source_s - s,
+                font_size=timecode_font_size, font_color=timecode_font_color, font_file=default_font,
             )
-            osd_filter_str = f",{osd_filter}"
 
+        actual_display_dur, ramp_info = display_plans[seg_count]
         if is_dynamic:
-            display_dur = display_plans[i][0]
-            # Clone a prematurely-ended source tail to the planned duration;
-            # the display plan, audio, and video must close on the same clock.
-            parts_v.append(
-                f"[{src_label}]trim=start={s:.3f}:end={video_end:.3f}{osd_filter_str},"
-                f"setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={display_dur:.9f},"
-                f"fps=fps={output_fps},trim=end_frame={round(display_dur * output_fps)},setpts=PTS-STARTPTS[v{seg_count}]"
-            )
-
-            # Audio: Linear cross-fade on cut boundaries
-            if input_has_audio.get(idx, False):
-                fade_d = min(audio_fade_duration_s, dur / 2.0) if audio_fade_duration_s > 0 else 0.0
-                if fade_d > 0:
-                    fade_out_st = max(0.0, dur - fade_d)
-                    afade_str = f",afade=t=in:ss=0:d={fade_d:.3f},afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}"
-                else:
-                    afade_str = ""
-                parts_a.append(
-                    f"[{audio_idx}:a]atrim=start={source_s:.3f}:end={source_e:.3f},"
-                    f"{_segment_audio_clock(source_s, audio_sample_rate, afade_str)},apad,"
-                    f"atrim=end_sample={round(display_dur*audio_sample_rate)},asetpts=N/SR/TB[a{seg_count}]"
-                )
-            else:
-                parts_a.append(f"anullsrc=r={audio_sample_rate}:cl=mono:d={display_dur:.9f}[a{seg_count}]")
+            pts_filter = "PTS-STARTPTS"
+            stop_fmt = f"{actual_display_dur:.9f}"
+        elif preselected_static and seg.state == "STATIC":
+            pts_filter = "PTS-STARTPTS"
+            stop_fmt = f"{actual_display_dur:.3f}"
+        elif ramp_info is not None:
+            pts_filter = ramp_info.pts_expr.replace(",", "\\,")
+            stop_fmt = f"{actual_display_dur:.3f}"
         else:
-            # Static segment speed scaling and speed ramping (与字幕映射同源)
-            actual_display_dur, ramp_info = display_plans[i]
-            is_pure_static = seg.state == "STATIC"
-            if preselected_static and is_pure_static:
-                # Sparse representatives no longer span the source duration;
-                # normalize their compact PTS and let tpad own the exact
-                # display duration from the source timeline plan.
-                pts_filter = "PTS-STARTPTS"
-            elif ramp_info is not None:
-                pts_filter = ramp_info.pts_expr.replace(",", "\\,")
-            else:
-                v_fast = dur / actual_display_dur if actual_display_dur > 0 else 1.0
-                pts_filter = f"(PTS-STARTPTS)/{v_fast:.4f}"
+            v_fast = dur / actual_display_dur if actual_display_dur > 0 else 1.0
+            pts_filter = f"(PTS-STARTPTS)/{v_fast:.4f}"
+            stop_fmt = f"{actual_display_dur:.3f}"
 
-            # 无论是纯静态稀疏帧还是变速快进段（PRESENCE、NIGHT_STATIONARY、MICRO_MOTION等），
-            # 监控切片末尾常因物理录像提前断流短缺数秒，导致视频提前 EOF，而音频已被 apad 补齐至 actual_display_dur。
-            # 统一通过 tpad=stop_mode=clone 补齐末帧，并用 trim=duration 精确截断，
-            # 确保视频轨与音频轨在源素材提前断流时依然保持 100% 毫秒级等长，杜绝 Concat 拼接时出现视频 PTS 空洞与断流。
-            fps_filter = (
-                f",tpad=stop_mode=clone:stop_duration={actual_display_dur:.3f}"
-                f",fps=fps={output_fps},trim=end_frame={round(actual_display_dur * output_fps)}"
-                ",setpts=PTS-STARTPTS"
+        parts_v.append(
+            f"[{src_label}]trim=start={s:.3f}:end={video_end:.3f}{osd_filter_str},"
+            f"setpts={pts_filter},tpad=stop_mode=clone:stop_duration={stop_fmt},"
+            f"fps=fps={output_fps},trim=end_frame={round(actual_display_dur * output_fps)},"
+            f"setpts=PTS-STARTPTS[v{seg_count}]"
+        )
+
+        if not input_has_audio.get(idx, False):
+            parts_a.append(f"anullsrc=r={audio_sample_rate}:cl=mono:d={actual_display_dur:.9f}[a{seg_count}]")
+        elif is_dynamic:
+            fade_d = min(audio_fade_duration_s, dur / 2.0) if audio_fade_duration_s > 0 else 0.0
+            afade_str = (
+                f",afade=t=in:ss=0:d={fade_d:.3f},afade=t=out:st={max(0.0, dur - fade_d):.3f}:d={fade_d:.3f}"
+                if fade_d > 0 else ""
             )
-            parts_v.append(
-                f"[{src_label}]trim=start={s:.3f}:end={video_end:.3f}{osd_filter_str},"
-                f"setpts={pts_filter}"
-                f"{fps_filter}[v{seg_count}]"
+            parts_a.append(
+                f"[{audio_idx}:a]atrim=start={source_s:.3f}:end={source_e:.3f},"
+                f"{_segment_audio_clock(source_s, audio_sample_rate, afade_str)},apad,"
+                f"atrim=end_sample={round(actual_display_dur*audio_sample_rate)},asetpts=N/SR/TB[a{seg_count}]"
             )
-            if input_has_audio.get(idx, False):
-                parts_a.append(build_retimed_audio(
-                    f"{audio_idx}:a", f"a{seg_count}", source_s, dur,
-                    actual_display_dur, ramp_info, audio_sample_rate,
-                ))
-            else:
-                parts_a.append(f"anullsrc=r={audio_sample_rate}:cl=mono:d={actual_display_dur:.9f}[a{seg_count}]")
+        else:
+            parts_a.append(build_retimed_audio(
+                f"{audio_idx}:a", f"a{seg_count}", source_s, dur,
+                actual_display_dur, ramp_info, audio_sample_rate,
+            ))
 
-        seg_count += 1
-
-    labels = "".join(f"[v{i}][a{i}]" for i in range(seg_count))
-    all_parts = scale_parts + parts_v + parts_a
+    seg_count = len(timeline)
     planned_frames = sum(round(duration * output_fps) for duration, _ in display_plans)
     planned_samples = round(planned_frames * audio_sample_rate / output_fps)
     single_audio_token = f"[{next(iter(used_audio_indices))}:a]" if len(used_audio_indices) == 1 else None
-    single_pass = _single_pass_dense_video(
-        timeline, source_timeline, display_plans, scale_parts, output_fps, planned_frames,
-        scale_mode=scale_mode, preselected_static=preselected_static, timecode_osd=timecode_osd,
-        sparse_inputs=sparse_input_set)
-    if single_pass is not None:
-        audio_labels = "".join(f"[a{i}]" for i in range(seg_count))
-        final_audio = (
-            f"aresample={audio_sample_rate}:async=1000:first_pts=0,"
-            f"apad,atrim=end_sample={planned_samples},asettb=1/{audio_sample_rate},asetpts=N[a]"
-        )
-        if (audio_groups_out is not None and seg_count >= GROUPED_AUDIO_MIN_SEGMENTS
-                and audio_input_offset == 0 and audio_input_index_override is None
-                and not sparse_input_set and input_has_audio.get(0, False)
-                and timeline[0].input_index == 0 and audio_sample_rate == 48000
-                and output_fps > 0 and int(output_fps) == output_fps
-                and audio_sample_rate % int(output_fps) == 0
-                and planned_samples * 4 <= GROUPED_AUDIO_MAX_BYTES):
-            groups = []
-            for gi, first in enumerate(range(0, seg_count, GROUPED_AUDIO_SEGMENTS)):
-                last = min(seg_count, first + GROUPED_AUDIO_SEGMENTS)
-                group_filter, _ = _window_audio_group(
-                    parts_a[first:last],
-                    source_timeline[first:last],
-                    "[0:a]",
-                    prefix=f"ag{gi}",
-                    out_label="chunk",
-                    first_index=first,
-                )
-                samples = sum(round(duration * audio_sample_rate)
-                              for duration, _ in display_plans[first:last])
-                groups.append((group_filter, samples))
-            assert sum(samples for _, samples in groups) == planned_samples
-            audio_groups_out.append(GroupedAudioPlan(
-                ";".join(single_pass), tuple(groups), "[1:a]" + final_audio,
-                audio_sample_rate, planned_samples))
-        if single_audio_token is not None and seg_count > HIERARCHICAL_AUDIO_GROUP_SIZE:
-            audio_graph = _build_hierarchical_audio(parts_a, source_timeline, single_audio_token)
-        else:
-            audio_graph = parts_a + [f"{audio_labels}concat=n={seg_count}:v=0:a=1[a_tmp]"]
-        return ";".join(single_pass + audio_graph + ["[a_tmp]" + final_audio])
-    if single_audio_token is not None and seg_count > HIERARCHICAL_AUDIO_GROUP_SIZE:
-        v_labels = "".join(f"[v{i}]" for i in range(seg_count))
-        audio_graph = _build_hierarchical_audio(parts_a, source_timeline, single_audio_token)
-        return ";".join(
-            scale_parts
-            + parts_v
-            + [f"{v_labels}concat=n={seg_count}:v=1:a=0[v_tmp]"]
-            + audio_graph
-            + [
-                f"[v_tmp]tpad=stop_mode=clone:stop_duration={planned_frames/output_fps:.3f},"
-                f"fps={output_fps},trim=end_frame={planned_frames},setpts=PTS-STARTPTS[v]",
-                f"[a_tmp]aresample={audio_sample_rate}:async=1000:first_pts=0,"
-                f"apad,atrim=end_sample={planned_samples},asettb=1/{audio_sample_rate},asetpts=N[a]",
-            ]
-        )
-    concat = (
-        f"{';'.join(all_parts)};{labels}concat=n={seg_count}:v=1:a=1[v_tmp][a_tmp];"
+    final_v = (
         f"[v_tmp]tpad=stop_mode=clone:stop_duration={planned_frames/output_fps:.3f},"
-        f"fps={output_fps},trim=end_frame={planned_frames},setpts=PTS-STARTPTS[v];"
+        f"fps={output_fps},trim=end_frame={planned_frames},setpts=PTS-STARTPTS[v]"
+    )
+    final_a = (
         f"[a_tmp]aresample={audio_sample_rate}:async=1000:first_pts=0,"
         f"apad,atrim=end_sample={planned_samples},asettb=1/{audio_sample_rate},asetpts=N[a]"
     )
-
-    return concat
+    single_pass = _single_pass_dense_video(
+        timeline, source_timeline, display_plans, scale_parts, output_fps, planned_frames,
+        scale_mode=scale_mode, preselected_static=preselected_static, timecode_osd=timecode_osd,
+        sparse_inputs=sparse_input_set,
+    )
+    use_hier_audio = single_audio_token is not None and seg_count > HIERARCHICAL_AUDIO_GROUP_SIZE
+    if single_pass is not None:
+        audio_graph = (
+            _build_hierarchical_audio(parts_a, source_timeline, single_audio_token) if use_hier_audio
+            else parts_a + ["".join(f"[a{i}]" for i in range(seg_count)) + f"concat=n={seg_count}:v=0:a=1[a_tmp]"]
+        )
+        return ";".join(single_pass + audio_graph + [final_a])
+    if use_hier_audio:
+        v_labels = "".join(f"[v{i}]" for i in range(seg_count))
+        audio_graph = _build_hierarchical_audio(parts_a, source_timeline, single_audio_token)
+        return ";".join(scale_parts + parts_v + [f"{v_labels}concat=n={seg_count}:v=1:a=0[v_tmp]"] + audio_graph + [final_v, final_a])
+    labels = "".join(f"[v{i}][a{i}]" for i in range(seg_count))
+    return ";".join(scale_parts + parts_v + parts_a + [f"{labels}concat=n={seg_count}:v=1:a=1[v_tmp][a_tmp]", final_v, final_a])
 

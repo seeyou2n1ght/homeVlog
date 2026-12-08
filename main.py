@@ -50,7 +50,6 @@ from src.pipeline import (
     process_date_cam,
     run_pipeline,
 )
-from src.hardware.autotune import apply_auto_tune
 from src.hardware.ffmpeg import FFmpegProcessRegistry, MediaTerminationUnconfirmed
 from src.stages.companion import build_batch_summary_item
 from src.core.database import VlogDatabase
@@ -61,6 +60,8 @@ from src.ui import (
     resolve_cli_camera,
     print_doctor_report,
     print_status_table,
+    empty_status_report,
+    empty_dry_run_plan,
     build_dry_run_plan,
     print_dry_run_plan,
     print_scan_results,
@@ -111,6 +112,10 @@ def _resolve_cam_or_exit(cam_spec, db, config) -> int | None:
         sys.exit(1)
 
 
+def _print_json(payload: dict) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+
+
 def _build_camera_display_map(db, groups, config, input_dirs) -> dict[int, str]:
     cam_map: dict[int, str] = {}
     for d, cam in groups:
@@ -131,12 +136,6 @@ def main():
         or args.status or args.reanalyze or args.failed or args.force_render
     )
     is_read_only = bool(args.doctor or args.status or args.dry_run)
-    is_lightweight = bool(
-        is_read_only
-        or args.exclude
-        or args.migrate_root
-        or (args.clean_temp and not has_run_intent)
-    )
 
     # Read-only commands without --config skip media cleanup enforcement;
     # mutating commands and --config always require confirmed cleanup.
@@ -150,11 +149,7 @@ def main():
     if args.debug:
         setup_logging(level_override=logging.DEBUG)
 
-    # Skip heavy auto-tune probing on read-only / maintenance commands.
-    if is_lightweight:
-        config = load_config(args.config, reload=True)
-    else:
-        config = load_config(args.config, reload=True, prepare=apply_auto_tune)
+    config = load_config(args.config, reload=True)
     if args.config:
         reset_semaphores()
 
@@ -197,12 +192,11 @@ def main():
 
     # 2. 维护操作：手动排除损坏原片 (--exclude)
     if args.exclude:
-        db = VlogDatabase()
-        try:
+        with VlogDatabase() as db:
             task = db.get_file_task(args.exclude)
             if task is None:
                 if args.as_json:
-                    print(json.dumps({"excluded": False, "filepath": args.exclude, "error": "not_found"}, ensure_ascii=False))
+                    _print_json({"excluded": False, "filepath": args.exclude, "error": "not_found"})
                 else:
                     console.print(f"[bold red]未在任务库中找到指定原片:[/] {args.exclude}")
                 sys.exit(1)
@@ -211,27 +205,21 @@ def main():
             with workspace_lease(renderer.TEMP_DIR):
                 db.exclude_file_task(args.exclude, reason=args.exclude_reason)
             if args.as_json:
-                print(json.dumps({
-                    "excluded": True,
-                    "filepath": args.exclude,
-                    "date": task["date"],
-                    "cam_index": task["cam_index"],
-                    "reason": args.exclude_reason,
-                }, ensure_ascii=False, indent=2))
+                _print_json({
+                    "excluded": True, "filepath": args.exclude,
+                    "date": task["date"], "cam_index": task["cam_index"], "reason": args.exclude_reason,
+                })
             else:
                 console.print(
                     f"[bold green]✔ 已标记排除:[/] {args.exclude} "
                     f"(日期 {task['date']}, 机位 {task['cam_index']}, 原因: {args.exclude_reason})"
                 )
-        finally:
-            db.close()
         return
 
     # 3. 维护操作：批量迁移源目录路径前缀 (--migrate-root OLD NEW)
     if args.migrate_root:
         old_prefix, new_prefix = args.migrate_root
-        db = VlogDatabase()
-        try:
+        with VlogDatabase() as db:
             from src.core.process_lock import workspace_lease
             from src.stages import renderer
             try:
@@ -239,23 +227,17 @@ def main():
                     stats = db.migrate_source_root(old_prefix, new_prefix, config=config)
             except ValueError as exc:
                 if args.as_json:
-                    print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+                    _print_json({"error": str(exc)})
                     raise SystemExit(2) from exc
                 parser.error(str(exc))
             if args.as_json:
-                print(json.dumps({
-                    "old_prefix": old_prefix,
-                    "new_prefix": new_prefix,
-                    **stats,
-                }, ensure_ascii=False, indent=2))
+                _print_json({"old_prefix": old_prefix, "new_prefix": new_prefix, **stats})
             else:
                 console.print(
                     f"[bold green]✔ 路径前缀迁移完成:[/] '{old_prefix}' -> '{new_prefix}' | "
                     f"更新原片={stats['file_tasks_updated']}, 更新机位={stats['camera_registry_updated']}, "
                     f"待复核指纹={stats['fingerprints_invalidated']}（未交付日期将在下次运行时安全重析，已交付日期保持覆盖保护）"
                 )
-        finally:
-            db.close()
         return
 
     # 4. 数据库状态速查总览表 (--status，严格只读连接，不建库也不触发 Schema 迁移)
@@ -263,42 +245,19 @@ def main():
         try:
             db = VlogDatabase(read_only=True)
         except FileNotFoundError:
-            empty_report = {
-                "summary": {
-                    "total_groups": 0, "completed": 0, "failed": 0, "rendering": 0,
-                    "pending": 0, "archived_offline": 0, "archive_unchecked": 0, "total_files": 0,
-                    "total_source_hours": 0.0, "total_output_gb": 0.0,
-                },
-                "hidden_completed_count": 0,
-                "filters": {
-                    "dates": date_filter or [],
-                    "cam_index": None,
-                    "only_failed": args.failed,
-                    "show_all": args.show_all,
-                    "recent_days": 14,
-                },
-                "groups": [],
-            }
             if args.as_json:
-                print(json.dumps(empty_report, ensure_ascii=False, indent=2), flush=True)
+                _print_json(empty_status_report(dates=date_filter, only_failed=args.failed, show_all=args.show_all))
             else:
                 console.print("[yellow]尚未初始化任务数据库。可先运行 'uv run python main.py --scan' 扫描素材。[/yellow]")
             return
-        try:
+        with db:
             target_cam = _resolve_cam_or_exit(args.cam, db, config)
             groups = get_date_cam_groups(db, dates=date_filter, cam_index=target_cam)
             cam_map = _build_camera_display_map(db, groups, config, input_dirs)
             print_status_table(
-                db,
-                camera_display_names=cam_map,
-                dates=date_filter,
-                cam_index=target_cam,
-                only_failed=args.failed,
-                show_all=args.show_all,
-                as_json=args.as_json,
+                db, camera_display_names=cam_map, dates=date_filter, cam_index=target_cam,
+                only_failed=args.failed, show_all=args.show_all, as_json=args.as_json,
             )
-        finally:
-            db.close()
         return
 
     # 6. 独立或前置清理临时批次文件 (--clean-temp)
@@ -311,8 +270,7 @@ def main():
     try:
         # 7. 纯扫描模式 (--scan)
         if args.scan:
-            db = VlogDatabase()
-            try:
+            with VlogDatabase() as db:
                 scan_res = scan_directory(db, input_dir=input_dirs)
                 target_cam = _resolve_cam_or_exit(args.cam, db, config)
                 groups = get_date_cam_groups(db, dates=date_filter, cam_index=target_cam)
@@ -323,17 +281,11 @@ def main():
                         totals = db.source_totals(d, cam)
                         done_c, count = totals["screened"], totals["files"]
                         st_tag = "[green]已就绪[/green]" if done_c == count else f"[yellow]{done_c}/{count}[/yellow]"
-                        group_stats[(d, cam)] = {
-                            "total_files": count,
-                            "duration_s": totals["duration"],
-                            "status_tag": st_tag,
-                        }
+                        group_stats[(d, cam)] = {"total_files": count, "duration_s": totals["duration"], "status_tag": st_tag}
                     console.print(f"[bold green]扫描入库完成:[/] 新增切片 {scan_res.added} 个, 跳过 {scan_res.skipped} 个 (共 {len(groups)} 个归档组)")
                     print_scan_results(groups, camera_display_names=cam_map, group_stats=group_stats)
                 else:
                     console.print("[yellow]未在指定输入目录中发现符合命名格式的监控切片文件。[/yellow]")
-            finally:
-                db.close()
             return
 
         # 8. 只读规划预览模式 (--dry-run)：严格只读连接，绝不扫描、建表、迁移或修改数据库
@@ -341,45 +293,25 @@ def main():
             try:
                 db = VlogDatabase(read_only=True)
             except FileNotFoundError:
-                empty_plan = {
-                    "read_only": True,
-                    "total_groups": 0,
-                    "total_files": 0,
-                    "total_source_hours": 0.0,
-                    "action_counts": {},
-                    "groups": [],
-                }
                 print_dry_run_plan(
-                    empty_plan,
-                    stage=args.stage,
-                    skip_render=skip_render,
-                    dashboard_enabled=dashboard_enabled,
-                    as_json=args.as_json,
+                    empty_dry_run_plan(), stage=args.stage, skip_render=skip_render,
+                    dashboard_enabled=dashboard_enabled, as_json=args.as_json,
                 )
                 return
-            try:
+            with db:
                 target_cam = _resolve_cam_or_exit(args.cam, db, config)
                 active_groups = get_date_cam_groups(db, dates=date_filter, cam_index=target_cam)
                 if args.failed:
                     active_groups = filter_failed_groups(db, active_groups)
                 cam_map = _build_camera_display_map(db, active_groups, config, input_dirs)
                 plan = build_dry_run_plan(
-                    db,
-                    groups=active_groups,
-                    camera_display_names=cam_map,
-                    skip_render=skip_render,
-                    force_render=args.force_render,
-                    reanalyze=args.reanalyze,
+                    db, groups=active_groups, camera_display_names=cam_map,
+                    skip_render=skip_render, force_render=args.force_render, reanalyze=args.reanalyze,
                 )
                 print_dry_run_plan(
-                    plan,
-                    stage=args.stage,
-                    skip_render=skip_render,
-                    dashboard_enabled=dashboard_enabled,
-                    as_json=args.as_json,
+                    plan, stage=args.stage, skip_render=skip_render,
+                    dashboard_enabled=dashboard_enabled, as_json=args.as_json,
                 )
-            finally:
-                db.close()
             return
 
         # 9. 运行前依赖检查

@@ -1,5 +1,6 @@
 """Pipeline message queue definitions and strongly-typed task structures."""
 from dataclasses import dataclass, field
+import heapq
 import queue
 import time
 from typing import Any
@@ -74,7 +75,6 @@ class AnalysisQueue(queue.Queue):
         self.cost_priority = False
 
     def _put(self, task):
-        import heapq
         dur = float(task.get("file_duration") or 0.0)
         if self.cost_priority:
             # SJF: 短作业优先（时长升序），让 300s 标准切片以秒级出清迅速喂饱渲染编队
@@ -85,11 +85,9 @@ class AnalysisQueue(queue.Queue):
         self.sequence += 1
 
     def _get(self):
-        import heapq
         return heapq.heappop(self.queue)[2]
 
     def _get_heavy(self, min_duration=600.0):
-        import heapq
         if not self.queue:
             raise queue.Empty
         heavy_idx = None
@@ -138,28 +136,6 @@ class AnalysisQueue(queue.Queue):
                 for _prio, _seq, task in self.queue
             )
 
-    def _find_short_index(self, max_duration: float) -> int | None:
-        best_idx = None
-        best_key = None
-        for i, (prio, seq, task) in enumerate(self.queue):
-            dur = float(task.get("file_duration") or 0.0)
-            if dur < max_duration:
-                key = (prio, seq)
-                if best_key is None or key < best_key:
-                    best_key = key
-                    best_idx = i
-        return best_idx
-
-    def _pop_at(self, idx: int):
-        import heapq
-        if idx == 0:
-            task = heapq.heappop(self.queue)[2]
-        else:
-            _, _, task = self.queue.pop(idx)
-            heapq.heapify(self.queue)
-        self.not_full.notify()
-        return task
-
     def has_short_tasks(self, max_duration: float = 600.0) -> bool:
         """Check whether any task with duration < max_duration remains queued."""
         with self.mutex:
@@ -168,86 +144,25 @@ class AnalysisQueue(queue.Queue):
                 for _prio, _seq, task in self.queue
             )
 
-    def get_short(self, block: bool = True, timeout: float | None = None, max_duration: float = 600.0):
-        """Pop the highest-priority task with duration < max_duration without spinning."""
-        with self.not_empty:
-            if not block:
-                idx = self._find_short_index(max_duration)
-                if idx is None:
-                    raise queue.Empty
-                return self._pop_at(idx)
-            elif timeout is None:
-                while (idx := self._find_short_index(max_duration)) is None:
-                    self.not_empty.wait()
-                return self._pop_at(idx)
-            elif timeout < 0:
-                raise ValueError("'timeout' must be a non-negative number")
-            else:
-                endtime = time.monotonic() + timeout
-                while (idx := self._find_short_index(max_duration)) is None:
-                    remaining = endtime - time.monotonic()
-                    if remaining <= 0.0:
-                        raise queue.Empty
-                    self.not_empty.wait(remaining)
-                return self._pop_at(idx)
-
     def steal_sublongest(
         self,
         max_duration: float = 1200.0,
         min_duration: float = 300.0,
     ) -> Any | None:
-        """Dynamically steal the sub-longest ('次长切片') task from the analysis queue.
+        """Steal the sub-longest task with min_duration <= dur < max_duration.
 
-        Thread-safe under self.mutex.
-        Scans queued tasks and finds the candidate whose file_duration satisfies:
-            min_duration <= dur < max_duration
-        with the maximum duration among candidates.
-
-        Tie-breaking rule:
-            1. Higher duration (primary)
-            2. Earlier file_start_time (secondary, chronological order)
-            3. Lower sequence number (tertiary, FIFO insertion order)
-
-        If a qualifying candidate is found:
-            - Removes the element from self.queue via pop(index)
-            - Immediately restores the min-heap invariant with heapq.heapify(self.queue)
-            - Wakes any producer waiting on queue space via self.not_full.notify()
-            - Stamps task with is_stolen = True
-            - Returns the stolen task (CRITICAL: does NOT call task_done()!)
-
-        If the queue is empty or no task meets the criteria, returns None
-        without corrupting the heap or raising exceptions.
+        Tie-breaking: higher duration, earlier file_start_time, lower sequence.
         """
-        import heapq
         with self.mutex:
-            if not self.queue:
-                return None
-
             best_idx = None
-            best_dur = -1.0
-            best_start_time = None
-            best_seq = None
-
+            best_key = None
             for i, (_prio, seq, task) in enumerate(self.queue):
                 dur = float(task.get("file_duration") or 0.0)
                 if min_duration <= dur < max_duration:
-                    start_time = str(task.get("file_start_time") or "")
-                    is_better = False
-                    if best_idx is None:
-                        is_better = True
-                    elif dur > best_dur:
-                        is_better = True
-                    elif dur == best_dur:
-                        if start_time < best_start_time:
-                            is_better = True
-                        elif start_time == best_start_time and seq < best_seq:
-                            is_better = True
-
-                    if is_better:
+                    key = (-dur, str(task.get("file_start_time") or ""), seq)
+                    if best_key is None or key < best_key:
+                        best_key = key
                         best_idx = i
-                        best_dur = dur
-                        best_start_time = start_time
-                        best_seq = seq
 
             if best_idx is None:
                 return None
@@ -255,16 +170,10 @@ class AnalysisQueue(queue.Queue):
             _, _, task = self.queue.pop(best_idx)
             heapq.heapify(self.queue)
             self.not_full.notify()
-
-            try:
+            if isinstance(task, dict):
                 task["is_stolen"] = True
-            except (TypeError, KeyError):
-                pass
-            try:
-                setattr(task, "is_stolen", True)
-            except Exception:
-                pass
-
+            else:
+                task.is_stolen = True
             return task
 
 

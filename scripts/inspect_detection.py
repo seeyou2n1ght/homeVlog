@@ -26,7 +26,6 @@ from src.algorithms.yolo_verifier import YoloVerifier
 from src.core.config import uses_software_pipeline
 from src.core.identity import parse_filename, ts_to_unix
 from src.core.profiles import resolve_camera_config
-from src.hardware.autotune import apply_auto_tune
 from src.hardware.ffmpeg import get_duration, run_ffmpeg
 from src.core.utils import load_config
 
@@ -69,7 +68,7 @@ def main():
     outdir = Path(args.outdir) if args.outdir else Path("./inspect_out")
     outdir.mkdir(parents=True, exist_ok=True)
 
-    config = load_config(reload=True, prepare=apply_auto_tune)
+    config = load_config(reload=True)
 
     if config.get("cameras"):
         config = resolve_camera_config(config, filepath=str(filepath.absolute()), cam_index=args.cam_index)

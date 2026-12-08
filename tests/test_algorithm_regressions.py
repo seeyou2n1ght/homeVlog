@@ -190,7 +190,7 @@ def test_valid_video_duration_tolerance(tmp_path):
 
 
 @pytest.mark.parametrize("fps", [20, 24])
-@pytest.mark.parametrize("state", ["DYNAMIC", "PRESENCE", "NIGHT_STATIONARY", "MICRO_MOTION"])
+@pytest.mark.parametrize("state", ["DYNAMIC", "PRESENCE", "NIGHT_STATIONARY", "MICRO_MOTION", "STATIC"])
 @pytest.mark.parametrize("at_tail", [False, True])
 def test_subframe_active_interval_keeps_its_display_frame(tmp_path, fps, state, at_tail):
     from src.hardware.ffmpeg import run_ffmpeg
@@ -213,7 +213,7 @@ def test_subframe_active_interval_keeps_its_display_frame(tmp_path, fps, state, 
     expected_frames = sum(round(d * fps) for d, _ in plans)
     fc = build_concat_filter(timeline, rows=[{"filepath": str(source), "has_audio": False}],
                              output_fps=fps, output_width=128, output_height=128,
-                             speed_ramping=False, sparse_mixed=False)
+                             speed_ramping=False)
     script = tmp_path / "filter.txt"
     script.write_text(fc, encoding="utf-8")
     output = tmp_path / "clock.mkv"
