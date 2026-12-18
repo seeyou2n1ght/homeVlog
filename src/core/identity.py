@@ -52,8 +52,11 @@ def parse_filename(filename: str) -> dict | None:
     cam = int(m.group(1))
     start_str = m.group(2)
     end_str = m.group(3)
-    start_ts = ts_to_unix(start_str)
-    end_ts = ts_to_unix(end_str)
+    try:
+        start_ts = ts_to_unix(start_str)
+        end_ts = ts_to_unix(end_str)
+    except (ValueError, OverflowError):
+        return None
     date = start_str[:8]
     return {
         "cam_index": cam,

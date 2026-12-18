@@ -37,11 +37,11 @@ def _extract_frame(filepath: str, timestamp: float, width: int, height: int, tim
         vframes=1,
         gpu=gpu,
     )
-    from src.hardware.scheduler import get_qsv_semaphore, get_nv_semaphore
+    from src.hardware.scheduler import get_qsv_semaphore, get_nvdec_semaphore
     if gpu == "cpu":
         lease = None  # run_ffmpeg owns the shared disk permit.
     else:
-        hardware = get_qsv_semaphore() if gpu == "qsv" else get_nv_semaphore()
+        hardware = get_qsv_semaphore() if gpu == "qsv" else get_nvdec_semaphore()
         lease = VideoLease(hardware)
     expected = width * height * 3
     for attempt in range(2):

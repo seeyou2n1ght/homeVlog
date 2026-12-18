@@ -25,7 +25,7 @@ from src.core.config import load_config, PROJECT_ROOT, OUTPUT_DIR, TEMP_DIR
 def check_python_environment() -> Dict[str, Any]:
     """检测 Python 版本与关键算法扩展包。"""
     version_str = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    passed = sys.version_info >= (3, 10)
+    passed = sys.version_info >= (3, 12)
 
     packages = {}
     for pkg in ["torch", "av", "ultralytics", "cv2", "rich", "psutil"]:
@@ -77,7 +77,9 @@ def check_ffmpeg_and_hardware_encoders() -> Dict[str, Any]:
     except Exception:
         first_line = "未知版本"
 
-    passed = bool(ffmpeg_path and ffprobe_path and (nvenc_supported or qsv_supported))
+    from src.core.config import uses_software_pipeline
+    software_mode = uses_software_pipeline(load_config())
+    passed = bool(ffmpeg_path and ffprobe_path and (software_mode or nvenc_supported or qsv_supported))
     return {
         "passed": passed,
         "ffmpeg_path": ffmpeg_path,
@@ -85,6 +87,7 @@ def check_ffmpeg_and_hardware_encoders() -> Dict[str, Any]:
         "version": first_line,
         "nvenc": nvenc_supported,
         "qsv": qsv_supported,
+        "software_mode": software_mode,
     }
 
 
@@ -116,24 +119,30 @@ def check_gpu_and_cuda() -> Dict[str, Any]:
     try:
         import pynvml
         pynvml.nvmlInit()
-        ver = pynvml.nvmlSystemGetDriverVersion()
-        info["driver_version"] = ver.decode() if isinstance(ver, bytes) else ver
+        try:
+            ver = pynvml.nvmlSystemGetDriverVersion()
+            info["driver_version"] = ver.decode() if isinstance(ver, bytes) else ver
+        finally:
+            pynvml.nvmlShutdown()
     except Exception:
         pass
 
     return info
 
 
-def check_storage_and_paths() -> Dict[str, Any]:
+def check_storage_and_paths(input_dirs: list[str] | None = None) -> Dict[str, Any]:
     """检测素材输入目录、输出磁盘空间与临时目录状态。"""
     config = load_config()
     from src.core.utils import get_input_dirs
 
-    input_dirs = get_input_dirs(config)
+    target_dirs = list(input_dirs) if input_dirs is not None else get_input_dirs(config)
     input_status = []
-    for d in input_dirs:
+    for d in target_dirs:
         t0 = time.monotonic()
-        exists = Path(d).exists()
+        try:
+            exists = Path(d).exists()
+        except OSError:
+            exists = False
         latency_ms = round((time.monotonic() - t0) * 1000, 1) if exists else None
         input_status.append({
             "path": d,
@@ -165,7 +174,9 @@ def check_storage_and_paths() -> Dict[str, Any]:
 def check_model_weights() -> Dict[str, Any]:
     """检测 YOLO 目标检测模型权重文件状态。"""
     config = load_config()
-    model_path_str = config.get("yolo", {}).get("model_path", "models/yolo11m.pt")
+    yolo_cfg = config.get("yolo", {}) or {}
+    enabled = bool(yolo_cfg.get("enabled", True))
+    model_path_str = yolo_cfg.get("model_path", "models/yolo11m.pt")
     model_path = Path(model_path_str)
     if not model_path.is_absolute():
         model_path = PROJECT_ROOT / model_path
@@ -174,24 +185,30 @@ def check_model_weights() -> Dict[str, Any]:
     size_mb = round(model_path.stat().st_size / (1024 * 1024), 2) if exists else 0.0
 
     return {
+        "enabled": enabled,
         "model_path": str(model_path),
         "exists": exists,
         "size_mb": size_mb,
     }
 
 
-def run_system_doctor() -> Dict[str, Any]:
+def run_system_doctor(input_dirs: list[str] | None = None) -> Dict[str, Any]:
     """执行全部就绪性检查并返回诊断结果字典。"""
     return {
         "python": check_python_environment(),
         "ffmpeg": check_ffmpeg_and_hardware_encoders(),
         "gpu": check_gpu_and_cuda(),
-        "storage": check_storage_and_paths(),
+        "storage": check_storage_and_paths(input_dirs=input_dirs),
         "model": check_model_weights(),
     }
 
 
-def print_doctor_report(console: Console = None, *, as_json: bool = False) -> bool:
+def print_doctor_report(
+    console: Console = None,
+    *,
+    as_json: bool = False,
+    input_dirs: list[str] | None = None,
+) -> bool:
     """以 Rich 格式或 JSON 在控制台打印系统就绪诊断报告。
 
     返回: True (全部就绪), False (存在关键阻塞项)
@@ -199,13 +216,14 @@ def print_doctor_report(console: Console = None, *, as_json: bool = False) -> bo
     if console is None:
         console = Console()
 
-    report = run_system_doctor()
+    report = run_system_doctor(input_dirs=input_dirs) if input_dirs is not None else run_system_doctor()
+    model_ok = (not report["model"].get("enabled", True)) or bool(report["model"]["exists"])
     all_passed = (
         bool(report["python"]["passed"])
         and bool(report["ffmpeg"]["passed"])
         and bool(report["storage"]["disk_ok"])
         and all(i["exists"] for i in report["storage"]["inputs"])
-        and bool(report["model"]["exists"])
+        and model_ok
     )
     if as_json:
         import json
@@ -228,7 +246,8 @@ def print_doctor_report(console: Console = None, *, as_json: bool = False) -> bo
     ff_data = report["ffmpeg"]
     if ff_data["passed"]:
         encoders = [name for flag, name in ((ff_data["nvenc"], "NVENC HEVC"), (ff_data["qsv"], "QSV HEVC")) if flag]
-        table.add_row("FFmpeg 硬件编解码", "[bold green]✔ 就绪[/bold green]", f"{ff_data['version'][:35]} | 硬件加速: {', '.join(encoders)}")
+        accel_desc = f"硬件加速: {', '.join(encoders)}" if encoders else "软件编码 (cpu_only)"
+        table.add_row("FFmpeg 硬件编解码", "[bold green]✔ 就绪[/bold green]", f"{ff_data['version'][:35]} | {accel_desc}")
     else:
         table.add_row("FFmpeg 硬件编解码", "[bold red]✖ 缺失[/bold red]", ff_data.get("error", "未检测到 hevc_nvenc 或 hevc_qsv 硬件加速编码器"))
 
@@ -249,7 +268,9 @@ def print_doctor_report(console: Console = None, *, as_json: bool = False) -> bo
     table.add_row("存储与网络挂载", st_status, " | ".join(storage_msgs))
 
     md_data = report["model"]
-    if md_data["exists"]:
+    if not md_data.get("enabled", True):
+        table.add_row("YOLO 视觉模型", "[dim]已禁用[/dim]", "yolo.enabled = false（跳过模型检查）")
+    elif md_data["exists"]:
         table.add_row("YOLO 视觉模型", "[bold green]✔ 就绪[/bold green]", f"{Path(md_data['model_path']).name} ({md_data['size_mb']} MB)")
     else:
         table.add_row("YOLO 视觉模型", "[bold red]✖ 缺失[/bold red]", f"模型文件不存在: {md_data['model_path']}")

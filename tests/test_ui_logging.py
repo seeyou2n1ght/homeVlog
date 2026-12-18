@@ -1143,3 +1143,229 @@ def test_reanalysis_preview_blocks_whole_selection(cli_workspace, monkeypatch, c
     monkeypatch.setattr("sys.argv", args + ["--force-render"])
     w.cli.main()
     assert json.loads(capsys.readouterr().out)["action_counts"] == {"REANALYZE_AND_RENDER": 2}
+
+
+def test_execute_groups_prepartitions_completed_and_compacts_summary(tmp_path, monkeypatch, capsys, caplog):
+    from contextlib import closing
+    from rich.console import Console
+    from src.core.database import VlogDatabase
+    from src.pipeline import execute_date_cam_groups
+    from src.ui import dashboard, print_batch_summary_table
+
+    monkeypatch.setattr(dashboard, "console", Console(width=220))
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with closing(VlogDatabase(tmp_path / "prepart.db")) as db:
+        for d in ("20260320", "20260321", "20261217", "20261218"):
+            fp = str(tmp_path / f"00_{d}080000_{d}080500.mp4")
+            db.add_file_task(fp, 0, d, f"{d}080000", f"{d}080500", 300.0)
+            if d != "20261218":
+                db.set_prescreen_result(fp, "STATIC")
+                db.set_render_status(d, 0, "COMPLETED", output_file=str(out_dir / f"{d}.mp4"))
+        # 给已完成日 20261217 增加一条新 PENDING 切片，验证安全告警仍保留
+        db.add_file_task(str(tmp_path / "00_20261217090000_20261217090500.mp4"), 0, "20261217", "20261217090000", "20261217090500", 300.0)
+
+        processed: list[str] = []
+        cleanups: list[int] = []
+        banners: list[dict] = []
+
+        def fake_process(_db, date, _cam, **kwargs):
+            processed.append(date)
+            return True
+
+        with caplog.at_level("WARNING", logger="homevlog"):
+            outcome = execute_date_cam_groups(
+                db,
+                [("20260320", 0), ("20260321", 0), ("20261217", 0), ("20261218", 0)],
+                config={"hardware": {"device": "cpu"}},
+                dashboard_enabled=False,
+                output_dir=out_dir,
+                process_fn=fake_process,
+                disk_check_fn=lambda *_: True,
+                storage_check_fn=lambda *_: None,
+                cleanup_fn=lambda: cleanups.append(1),
+                summary_item_fn=lambda _db, d, c, *_a, **_k: {
+                    "date": d, "cam_index": c, "cam_name": "Cam 0", "total_files": 1,
+                    "input_duration_s": 300.0, "vlog_duration_s": 30.0, "condensation_ratio": 10.0,
+                    "output_size_mb": 12.0, "wall_clock_s": 5.0, "speedup_x": 60.0, "status": "SUCCESS",
+                },
+                banner_fn=lambda **kw: banners.append(kw),
+                show_batch_banner_for_single=True,
+                print_summary_table=True,
+            )
+
+        assert processed == ["20261218"]
+        assert len(cleanups) == 1
+        assert outcome["total"] == 4 and outcome["ok"] == 1 and outcome["skipped"] == 3 and outcome["failed"] == 0
+        assert outcome["skipped_date_range"] == ("20260320", "20261217")
+        assert len(banners) == 1
+        assert banners[0]["total_groups"] == 1
+        assert banners[0]["date_range"] == ("20261218", "20261218")
+        assert banners[0]["skipped_completed"] == 3
+        assert "20261217 cam0 已交付，但有 1 个待处理素材" in caplog.text
+
+        # 全量跳过场景只输出简洁一行，不输出空表格
+        capsys.readouterr()
+        print_batch_summary_table([], skipped_completed=3, skipped_date_range=("20260320", "20261217"))
+        text = capsys.readouterr().out
+        assert "已交付跳过 3 组" in text
+        assert "20260320 ~ 20261217" in text
+
+
+def test_cli_no_scan_and_date_filtered_scan(cli_workspace, monkeypatch):
+    w = cli_workspace
+    scan_calls: list[dict] = []
+
+    def spy_scan(_db, input_dir=None, *, dates=None):
+        scan_calls.append({"input_dir": input_dir, "dates": dates})
+        return None
+
+    monkeypatch.setattr(w.cli, "scan_directory", spy_scan)
+
+    # 1. --date 20260901 应仅扫描目标日期
+    monkeypatch.setattr("sys.argv", ["main.py", "--date", "20260901", "--no-tui", "--no-render"])
+    w.cli.main()
+    assert len(scan_calls) == 1
+    assert scan_calls[0]["dates"] == ["20260901"]
+
+    # 2. --no-scan 应跳过 scan_directory
+    scan_calls.clear()
+    monkeypatch.setattr("sys.argv", ["main.py", "--date", "20260901", "--no-scan", "--no-tui", "--no-render"])
+    w.cli.main()
+    assert scan_calls == []
+
+    # 3. --no-scan 与 --scan 冲突应退出码 2
+    monkeypatch.setattr("sys.argv", ["main.py", "--scan", "--no-scan"])
+    with pytest.raises(SystemExit) as exc_info:
+        w.cli.main()
+    assert exc_info.value.code == 2
+
+
+def test_cli_display_layering_and_historical_folding(tmp_path, monkeypatch, capsys):
+    from rich.console import Console
+    from src.ui import (
+        dashboard,
+        print_dry_run_plan,
+        print_scan_results,
+        print_startup_banner,
+        print_summary_card,
+    )
+
+    monkeypatch.setattr(dashboard, "console", Console(width=220))
+
+    # 1. 批量上下文中的单日启动提示为紧凑单行，不重复硬件分工大卡片
+    print_startup_banner(
+        date="20261218", cam_index=0, total_files=50, total_duration_s=36000.0,
+        cam_name="baby_room", batch_progress="[1/2]", device_info="RTX 3060Ti",
+    )
+    compact_banner = capsys.readouterr().out
+    assert "[1/2]" in compact_banner and "20261218" in compact_banner
+    assert "RTX 3060Ti" not in compact_banner
+
+    # 2. 单日完成卡片：无缺口且成片存在时不展示 0 缺口和“本地成片”冗余行
+    out = tmp_path / "DailyVlog_20261218.mp4"
+    out.write_bytes(b"video")
+    out.with_suffix(".meta.json").write_text(json.dumps({
+        "metrics": {"vlog_duration_s": 60.0, "source_duration_by_state_s": {"DYNAMIC": 30.0, "STATIC": 0.0}},
+        "unavailable_source_ranges": [],
+        "skipped_sources": [],
+        "delivery_mapping": {"status": "AVAILABLE", "clock_validation": {"method": "packet_pts", "packets": 1000, "max_error_ticks": 0}},
+    }), encoding="utf-8")
+    print_summary_card("20261218", 0, 10, 3600.0, out, 12.0, cam_name="baby_room")
+    card_out = capsys.readouterr().out
+    assert "源素材缺口" not in card_out
+    assert "本地成片" not in card_out
+    assert "静态" not in card_out  # 0.0s 状态已过滤
+    assert "+META" in card_out
+
+    # 3. --dry-run 优先展示待执行组，折叠 35 个历史已交付组
+    plan_groups = [
+        {"date": f"202604{i:02d}", "cam_index": 0, "cam_name": "baby_room", "action": "SKIP_COMPLETED",
+         "total_files": 10, "prescreen_pending": 0, "analysis_pending": 0}
+        for i in range(1, 36)
+    ] + [
+        {"date": "20261218", "cam_index": 0, "cam_name": "baby_room", "action": "ANALYZE_AND_RENDER",
+         "total_files": 20, "prescreen_pending": 20, "analysis_pending": 0}
+    ]
+    print_dry_run_plan({
+        "read_only": True, "total_groups": 36, "total_files": 370, "total_source_hours": 100.0,
+        "action_counts": {"SKIP_COMPLETED": 35, "ANALYZE_AND_RENDER": 1},
+        "groups": plan_groups,
+    })
+    dry_out = capsys.readouterr().out
+    assert "20261218" in dry_out
+    assert "另有 35 个已交付归档组将跳过" in dry_out
+
+    # 4. --scan 超过 20 组时折叠更早的已就绪组
+    scan_groups = [(f"202605{i:02d}", 0) for i in range(1, 26)]
+    scan_stats = {
+        g: {"total_files": 10, "duration_s": 3600.0, "status_tag": "[green]已就绪[/green]"}
+        for g in scan_groups
+    }
+    print_scan_results(scan_groups, group_stats=scan_stats, recent_days=14)
+    scan_out = capsys.readouterr().out
+    assert "已折叠 11 个更早的已就绪归档组" in scan_out
+
+    # 5. 仪表盘实际调度枚举中文化映射
+    from src.ui.dashboard import PipelineDashboard
+    dash = PipelineDashboard("20261218", 0, total_prescreen=10, enabled=False, cam_name="baby_room")
+    for raw_state, expected_cn in (
+        ("NORMAL_DECOUPLED", "独立调度"),
+        ("COOPERATIVE_BURST", "协同突发"),
+        ("COOPERATIVE_RENDER_COEXIST", "协同共存"),
+        ("RENDER_PREEMPTION_YIELD", "渲染让步"),
+    ):
+        dash.set_scheduler_state(raw_state, active_nv=1, max_nv=1)
+        rec = Console(record=True, width=140)
+        rec.print(dash._generate_view())
+        assert expected_cn in rec.export_text()
+
+
+def test_cli_recovery_fallback_does_not_double_count_skipped(cli_workspace, monkeypatch, capsys):
+    """存在 .delivery_backup_* 回退主循环时，筛选分支的跳过总数不应翻倍。"""
+    from rich.console import Console
+    from src.core.config import OUTPUT_DIR
+    from src.ui import dashboard
+
+    w = cli_workspace
+    monkeypatch.setattr(dashboard, "console", Console(width=220))
+    # 制造 .delivery_backup_* 迫使 execute_date_cam_groups 走主循环回退分支
+    backup_dir = OUTPUT_DIR / ".delivery_backup_probe"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    w.db.set_render_status("20260901", 0, "COMPLETED")
+    # 两个待执行 + 一个已完成：确保触发 print_batch_summary_table
+    w.db.add_file_task("cam0_20260903.mp4", 0, "20260903", "20260903000000", "20260903000100", 60.0)
+    monkeypatch.setattr("sys.argv", ["main.py", "--cam", "0", "--no-scan", "--no-tui", "--no-render"])
+    w.cli.main()
+    out = capsys.readouterr().out
+    assert "2 成功 · 1 跳过" in out
+    assert "2 跳过" not in out
+
+
+def test_doctor_and_config_validation_regression(tmp_path, monkeypatch):
+    from pathlib import Path
+    from src.core.config import validate_config
+    from src.ui import doctor
+
+    # 1. validate_config 拒绝 max_nv_decoders=0 与非法 static_mode
+    with pytest.raises(ValueError, match="max_nv_decoders"):
+        validate_config({"scheduler": {"max_nv_decoders": 0}})
+    with pytest.raises(ValueError, match="static_mode"):
+        validate_config({"render": {"static_mode": "invalid_mode"}})
+
+    # 2. doctor 捕获目录 SMB OSError 且感知 yolo.enabled=False
+    monkeypatch.setattr(doctor, "load_config", lambda: {
+        "paths": {"input_dirs": [str(tmp_path / "broken_smb")]},
+        "recovery": {"min_disk_space_gb": 0},
+        "yolo": {"enabled": False, "model_path": str(tmp_path / "missing.pt")},
+    })
+    orig_exists = Path.exists
+    def flaky_exists(self):
+        if self.name == "broken_smb":
+            raise OSError("network unreachable")
+        return orig_exists(self)
+    monkeypatch.setattr(Path, "exists", flaky_exists)
+    st = doctor.check_storage_and_paths()
+    assert st["inputs"][0]["exists"] is False
+    md = doctor.check_model_weights()
+    assert md["enabled"] is False and md["exists"] is False

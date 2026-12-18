@@ -163,6 +163,7 @@ def validate_config(config):
 
     positive = {
         "hardware": ("max_nv_concurrency", "max_qsv_concurrency", "max_qsv_analysis_concurrency", "max_qsv_render_concurrency", "max_io_concurrency"),
+        "scheduler": ("max_nv_decoders",),
         "detection": ("prescreen_parallel", "analysis_max_workers", "analysis_buffer_mb", "prescreen_segments", "analysis_fps", "prescreen_diff_threshold", "motion_sensitivity"),
         "render": ("batch_max_files", "max_concurrency", "inactivity_timeout_s", "qsv_timeout_s", "static_sample_window_s", "dynamic_window_max_s"),
         "segment": ("min_motion_duration", "min_static_duration", "static_keyframe_interval", "keyframe_display_duration", "min_static_display_duration", "max_static_display_duration"),
@@ -194,6 +195,7 @@ def validate_config(config):
         ("detection", "prescreen_mode"): {"keyframes", "auto", "legacy_seek"},
         ("pipeline", "prescreen_gpu_policy"): {"qsv_only", "cuda_only", "alternating"},
         ("pipeline", "render_gpu_policy"): {"heterogeneous", "nv_only", "qsv_only"} | SOFTWARE_RENDER_POLICIES,
+        ("render", "static_mode"): {"hybrid_keyframe", "continuous"},
     }
     for (section, key), allowed in modes.items():
         value = config.get(section, {}).get(key)
@@ -221,6 +223,7 @@ def validate_config(config):
 
     for section, keys in {
         "hardware": ("max_nv_concurrency", "max_qsv_concurrency", "max_qsv_analysis_concurrency", "max_qsv_render_concurrency", "max_io_concurrency"),
+        "scheduler": ("max_nv_decoders",),
         "detection": ("prescreen_parallel", "analysis_max_workers"),
         "render": ("batch_max_files", "max_concurrency"),
     }.items():

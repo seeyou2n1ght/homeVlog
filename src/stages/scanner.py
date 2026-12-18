@@ -137,9 +137,69 @@ class ScanResult:
     frozen_pending: int
 
 
+def filter_input_dirs_for_camera(
+    input_dirs: list[str],
+    cam_spec: str | int | None,
+    db=None,
+    config: dict | None = None,
+) -> list[str]:
+    """Narrow scan directories to those matching cam_spec when resolvable; otherwise fall back to all."""
+    dirs = [str(p) for p in input_dirs]
+    if cam_spec is None or len(dirs) <= 1:
+        return dirs
+
+    cfg = config if config is not None else load_config()
+    cfg_cameras = cfg.get("cameras", {}) or {}
+    target_macs: set[str] = set()
+    target_dirs_norm: set[str] = set()
+
+    text = str(cam_spec).strip()
+    if isinstance(cam_spec, int) or text.isdigit():
+        cam_idx = int(cam_spec)
+        if db is not None and not getattr(db, "is_closed", False):
+            rows = db.conn.execute(
+                "SELECT camera_id FROM camera_registry WHERE cam_index = ?",
+                (cam_idx,),
+            ).fetchall()
+            for row in rows:
+                identity = str(row["camera_id"])
+                mac, sep, _channel = identity.rpartition(":channel")
+                if sep and re.fullmatch(r"[A-Fa-f0-9]{12}", mac):
+                    target_macs.add(mac.upper())
+                elif sep and mac:
+                    target_dirs_norm.add(os.path.normcase(os.path.normpath(mac)))
+    else:
+        token = text.casefold()
+        for mac, settings in cfg_cameras.items():
+            if isinstance(settings, dict) and token in {
+                str(settings.get("alias", "")).strip().casefold(),
+                str(settings.get("profile", "")).strip().casefold(),
+                str(mac).strip().casefold(),
+            }:
+                target_macs.add(str(mac).strip().upper())
+        if not target_macs and re.fullmatch(r"[a-f0-9]{4,12}", token):
+            for d in dirs:
+                d_mac = parse_camera_dir(d).get("mac")
+                if d_mac and d_mac.casefold().endswith(token):
+                    target_macs.add(d_mac.upper())
+
+    if not target_macs and not target_dirs_norm:
+        return dirs
+
+    matched: list[str] = []
+    for d in dirs:
+        d_mac = parse_camera_dir(d).get("mac")
+        d_norm = os.path.normcase(os.path.normpath(d))
+        if (d_mac and d_mac.upper() in target_macs) or d_norm in target_dirs_norm:
+            matched.append(d)
+    return matched if matched else dirs
+
+
 def scan_directory(
     db: VlogDatabase,
     input_dir: str | list[str] | None = None,
+    *,
+    dates: list[str] | set[str] | None = None,
 ) -> ScanResult:
     config = load_config()
     if input_dir is None:
@@ -152,6 +212,8 @@ def scan_directory(
     else:
         target_dirs = []
 
+    target_dates = set(dates) if dates is not None else None
+    known_paths = db.get_existing_filepaths() if hasattr(db, "get_existing_filepaths") else set()
     freeze_minutes = config.get("recovery", {}).get("scanner_freeze_minutes", 10)
     stabilize_wait = config.get("recovery", {}).get("file_stabilize_wait", 1.2)
     skip_today = config.get("recovery", {}).get("skip_today", False)
@@ -166,8 +228,8 @@ def scan_directory(
             for target_dir in target_dirs:
                 directory_start = time.monotonic()
                 progress.update(f"检查目录 {target_dir}", total_added + total_skipped + total_frozen)
-                logger.info("scanning: %s (freeze=%dmin, skip_today=%s)", target_dir, freeze_minutes, skip_today,
-                            extra={"startup_progress": True})
+                date_note = f", dates={len(target_dates)}" if target_dates is not None else ""
+                logger.info("scanning: %s (freeze=%dmin, skip_today=%s%s)", target_dir, freeze_minutes, skip_today, date_note)
                 if not os.path.isdir(target_dir):
                     raise FileNotFoundError(f"输入目录不可用，停止本轮处理: {target_dir}")
 
@@ -189,9 +251,17 @@ def scan_directory(
                             if not entry.is_file() or not entry.name.endswith(".mp4"):
                                 continue
 
+                            if entry.path in known_paths:
+                                total_skipped += 1
+                                continue
+
                             info = parse_filename(entry.name)
                             if info is None:
                                 logger.debug("skip unrecognized filename: %s", entry.name)
+                                continue
+
+                            if target_dates is not None and info["date"] not in target_dates:
+                                total_skipped += 1
                                 continue
 
                             if skip_today and info["date"] == current_date:
@@ -241,6 +311,7 @@ def scan_directory(
                                 added, skipped = db.add_file_tasks_batch(pending_batch)
                                 total_added += added
                                 total_skipped += skipped
+                                known_paths.update(t["filepath"] for t in pending_batch)
                                 pending_batch.clear()
                         except OSError:
                             logger.exception("无法扫描文件: %s", entry.path)
@@ -254,11 +325,12 @@ def scan_directory(
                     b_added, b_skipped = db.add_file_tasks_batch(pending_batch)
                     total_added += b_added
                     total_skipped += b_skipped
+                    known_paths.update(t["filepath"] for t in pending_batch)
                 finished = time.monotonic()
                 logger.info("目录扫描完成 %s: 条目=%d 目录检查=%.3fs 枚举首条=%s 枚举等待=%.3fs 目录总耗时=%.3fs",
                             target_dir, entry_count, enumeration_start - directory_start,
                             f"{first_entry_s:.3f}s" if first_entry_s is not None else "无",
-                            enumeration_s, finished - directory_start, extra={"startup_progress": True})
+                            enumeration_s, finished - directory_start)
         except OSError:
             logger.exception("扫描失败，停止本轮处理；已入库记录保留，下次可继续。当前操作: %s", progress.state[0])
             raise

@@ -172,6 +172,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="当遇到不可读或损坏原片时安全降级跳过，允许继续该日剩余正常素材的浓缩交付",
     )
+    group_pipeline.add_argument(
+        "--no-scan",
+        action="store_true",
+        help="跳过启动时的输入目录扫描，直接基于任务库已有记录执行",
+    )
 
     # 3. 状态速查与系统诊断
     group_diag = parser.add_argument_group("📊 状态速查与诊断 (Status & Diagnostics)")

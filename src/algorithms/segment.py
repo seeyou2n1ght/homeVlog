@@ -230,7 +230,11 @@ def finalize_analysis_segments(
     yolo_before = len(segments)
     yolo_telemetry = {}
     if yolo_verifier:
-        yolo_device = "cpu" if effective_gpu == "cpu" else config.get("hardware", {}).get("device", "cpu")
+        yolo_device = (
+            "cpu"
+            if effective_gpu == "cpu"
+            else (config.get("yolo", {}).get("device") or config.get("hardware", {}).get("device", "cpu"))
+        )
         # yolo_buffer 帧键以解码实际 effective_fps 为基准，禁止使用固定的 detector.fps
         segments = yolo_verifier.verify(
             filepath, segments, gpu=effective_gpu, device=yolo_device, frames_buffer=yolo_buffer, analysis_fps=effective_fps,
@@ -398,7 +402,7 @@ def refine_activity_segments(segments: list[Segment], labels: list[dict], config
             state = next((e[2] for e in relevant if e[0] < end and e[1] > start), None)
             lo, hi = bisect_left(times, start), bisect_left(times, end)
             seg_max_e = max(energies[lo:hi], default=parent.max_energy)
-            if state == "DYNAMIC" and "YOLO_NEGATIVE" in (parent.review_reason or ""):
+            if state == "DYNAMIC" and "YOLO_NEGATIVE" in (parent.review_reason or "") and micro_cfg.get("enabled", True):
                 if parent.state == "MICRO_MOTION":
                     state = "MICRO_MOTION"
                 elif not is_night_hour(start, night_hours):

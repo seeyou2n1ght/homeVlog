@@ -137,17 +137,27 @@ class RichConsoleBridgeHandler(logging.Handler):
                     brief = f"[{record.levelname}] {record.getMessage()}"
                     dash.add_alert(brief, key=getattr(record, "reason", None))
             else:
-                # 仪表盘未激活：直接着色输出到终端
-                color = "white"
-                if record.levelno >= logging.ERROR:
-                    color = "bold red"
-                elif record.levelno >= logging.WARNING:
-                    color = "yellow"
-                elif record.levelno == logging.INFO:
-                    color = "cyan"
+                from rich.text import Text
+                # 仪表盘未激活：启动进度用轻量提示样式，告警/错误保留醒目标签
+                if record.levelno == logging.INFO and getattr(record, "startup_progress", False):
+                    self._console.print(Text.assemble(("• ", "cyan"), record.getMessage()))
+                else:
+                    color = "white"
+                    if record.levelno >= logging.ERROR:
+                        color = "bold red"
+                    elif record.levelno >= logging.WARNING:
+                        color = "yellow"
+                    elif record.levelno == logging.INFO:
+                        color = "cyan"
 
-                sub = getattr(record, "subsystem", "core")
-                self._console.print(f"[{color}][{record.levelname:<5}][/{color}] [dim]\\[{sub}][/dim] {record.getMessage()}")
+                    sub = getattr(record, "subsystem", "core")
+                    self._console.print(Text.assemble(
+                        (f"[{record.levelname:<5}]", color),
+                        " ",
+                        (f"[{sub}]", "dim"),
+                        " ",
+                        record.getMessage(),
+                    ))
         except Exception:
             self.handleError(record)
 

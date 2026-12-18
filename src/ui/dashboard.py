@@ -107,6 +107,17 @@ def get_hardware_summary_string(config: Optional[Dict[str, Any]] = None) -> str:
     return "核显/CPU（解码+粗筛）＋ 独立算力（AI 分析+渲染）"
 
 
+def _format_date_span(date_range: Optional[Tuple[str, str]]) -> str:
+    if not date_range:
+        return ""
+    start_date, end_date = date_range
+    if not start_date and not end_date:
+        return ""
+    if start_date == end_date or not end_date:
+        return f"（{start_date}）"
+    return f"（{start_date} ~ {end_date}）"
+
+
 def print_batch_startup_banner(
     total_groups: int,
     date_range: Tuple[str, str],
@@ -114,6 +125,9 @@ def print_batch_startup_banner(
     output_dir: str = "output",
     device_info: str | None = None,
     config: Optional[Dict[str, Any]] = None,
+    *,
+    skipped_completed: int = 0,
+    skipped_date_range: Optional[Tuple[str, str]] = None,
 ) -> None:
     """在多天批量浓缩任务启动时，打印宏观全局规划 Banner。"""
     if not device_info:
@@ -123,7 +137,11 @@ def print_batch_startup_banner(
 
     start_date, end_date = date_range
     date_str = f"{start_date} ~ {end_date}" if start_date != end_date else start_date
-    table.add_row("📅 任务规划:", f"共发现 [bold yellow]{total_groups}[/] 个归档任务 (日期跨度: [bold white]{date_str}[/])")
+    task_label = "待处理归档任务" if skipped_completed > 0 else "归档任务"
+    table.add_row("📅 任务规划:", f"共 [bold yellow]{total_groups}[/] 个{task_label} (日期跨度: [bold white]{date_str}[/])")
+    if skipped_completed > 0:
+        span_str = _format_date_span(skipped_date_range)
+        table.add_row("⏭️ 历史跳过:", f"[cyan]{skipped_completed}[/] 个已交付归档组{span_str} [dim]（重做请传 --force-render）[/dim]")
 
     cam_str = ", ".join(cameras) if cameras else "全机位"
     table.add_row("📷 监控机位:", f"[bold green]{cam_str}[/]")
@@ -132,7 +150,7 @@ def print_batch_startup_banner(
 
     panel = Panel(
         table,
-        title="[bold blue]🚀 HomeVlog 多天监控批量浓缩任务启动[/bold blue]",
+        title="[bold blue]🚀 HomeVlog 监控浓缩批量任务启动[/bold blue]",
         subtitle="[dim]Batch Video Summarization Engine[/dim]",
         border_style="bright_blue",
         padding=(1, 2),
@@ -151,18 +169,24 @@ def print_startup_banner(
     batch_progress: Optional[str] = None,
     config: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """以高质感 Rich 面板展示流水线启动配置与硬件就绪状态。"""
+    """展示单日流水线启动信息：批量上下文中采用紧凑单行标题，独立单日展示完整卡片。"""
+    hours = total_duration_s / 3600.0
+    cam_label = cam_name or f"Cam {cam_index}"
+    if batch_progress:
+        out_hint = f"  [dim]→ {Path(output_path).name}[/dim]" if output_path else ""
+        console.print(
+            f"[bold cyan]▶ {batch_progress}[/] 处理日期 [bold white]{date}[/] | "
+            f"监控机位 [bold yellow]{cam_label}[/] | "
+            f"[bold green]{total_files}[/] 切片 ([yellow]{hours:.2f}h[/]){out_hint}"
+        )
+        return
+
     if not device_info:
         device_info = get_hardware_summary_string(config=config)
 
-    hours = total_duration_s / 3600.0
     table = _kv_grid()
-
-    cam_label = cam_name or f"Cam {cam_index}"
-    progress_tag = f" [bold cyan]{batch_progress}[/]" if batch_progress else ""
-    table.add_row("📅 处理日期:", f"[bold white]{date}[/]{progress_tag}")
+    table.add_row("📅 处理日期:", f"[bold white]{date}[/]")
     table.add_row("📷 监控机位:", f"[bold yellow]{cam_label}[/]")
-
     table.add_row(
         "🎬 输入素材:",
         f"[bold green]{total_files}[/] 个监控切片 | 原始总时长: [bold yellow]{hours:.2f}[/] 小时",
@@ -216,83 +240,89 @@ def print_summary_card(
             m_data = {}
             logging.getLogger("homevlog").warning("Delivery summary metadata unreadable: %s", exc)
 
-    # 核心指标统计表
-    metric_table = Table(show_header=True, header_style="bold cyan", border_style="dim")
-    metric_table.add_column("指标类别", style="bold", width=18)
+    # 核心指标统计表（默认仅展示高信噪比指标，异常/缺口按需展开）
+    metric_table = Table(show_header=False, box=None, padding=(0, 2))
+    metric_table.add_column("指标类别", style="bold cyan", justify="right", width=16)
     metric_table.add_column("数值与明细", style="white")
     metric_table.add_row("监控机位", cam_name or f"Cam {cam_index}")
-
     metric_table.add_row(
         "输入素材",
-        f"[bold]{total_files}[/] 个文件 (总计 [yellow]{total_input_dur / 3600:.2f}[/] 小时)",
-    )
-    metric_table.add_row(
-        "输出成片",
-        f"[bold green]{output_path.name}[/] ([cyan]{file_sz_mb:.2f} MB[/cyan])",
+        f"[bold]{total_files}[/] 个文件（总计 [yellow]{total_input_dur / 3600:.2f}[/] 小时）",
     )
 
-    metric_table.add_row("本地成片", "存在" if output_path.is_file() else "未找到")
-    mapping = m_data.get("delivery_mapping", {})
-    clock = mapping.get("clock_validation", {})
-    if mapping.get("status") == "AVAILABLE" and clock.get("method") == "packet_pts":
-        label = "实测最大误差" if "tolerance_ticks" in clock else "校验误差上限"
-        metric_table.add_row("交付时时钟", f"{clock['packets']:,} 个视频包 · {label} {clock['max_error_ticks']:g} tick")
-    else:
-        metric_table.add_row("交付时时钟", "无校验记录")
-    if "unavailable_source_ranges" in m_data and "skipped_sources" in m_data:
-        gaps = m_data["unavailable_source_ranges"]
-        skipped = m_data["skipped_sources"]
-        missing_s = sum(item["missing_duration_s"] for item in gaps)
-        skipped_s = sum(item.get("nominal_duration_s") or 0 for item in skipped)
-        metric_table.add_row("源素材缺口", f"缺失 {len(gaps)} 段 / {missing_s:.1f} 秒 · 跳过 {len(skipped)} 个文件 / 名义 {skipped_s:.1f} 秒")
-        for item in gaps:
-            start = datetime.strptime(item["source_start"], "%Y%m%d%H%M%S")
-            left = start + timedelta(seconds=item["missing_start_offset_s"])
-            right = start + timedelta(seconds=item["missing_end_offset_s"])
-            metric_table.add_row("缺失源时段", f"{left:%m-%d %H:%M:%S} – {right:%m-%d %H:%M:%S}")
-        for item in skipped:
-            metric_table.add_row("跳过源时段", f"{item['source_start']} – {item['source_end']}")
+    srt_path = output_path.with_suffix(".srt")
+    asset_badges = []
+    if srt_path.exists():
+        asset_badges.append("SRT")
+    if meta_path.exists():
+        asset_badges.append("META")
+    badge_suffix = f" [dim]· +{'/+'.join(asset_badges)}[/dim]" if asset_badges else ""
+    metric_table.add_row(
+        "输出成片",
+        f"[bold green]{output_path.name}[/]（[cyan]{file_sz_mb:.2f} MB[/cyan]）{badge_suffix}",
+    )
+
+    if not output_path.is_file():
+        metric_table.add_row("本地成片", "[bold red]未找到[/bold red]")
+
     if vlog_dur and vlog_dur > 0:
         condense_ratio = total_input_dur / max(vlog_dur, 0.1)
         v_m, v_s = divmod(int(vlog_dur), 60)
         metric_table.add_row(
-            "成片时长与浓缩比",
-            f"[bold green]{condense_ratio:.1f}× 浓缩[/bold green] (成片时长: [cyan]{v_m:02d}分{v_s:02d}秒[/cyan])",
+            "成片时长",
+            f"[bold green]{condense_ratio:.1f}× 浓缩[/bold green]（成片 [cyan]{v_m:02d}分{v_s:02d}秒[/cyan]）",
         )
+
+    metric_table.add_row(
+        "处理耗时",
+        f"[bold yellow]{el_m:02d}分{el_s:02d}秒[/bold yellow]（[bold red]{speedup:.1f}× 实时[/bold red]）",
+    )
 
     if by_state:
         names = {"DYNAMIC": "动态", "DYNAMIC_AUDIO": "声音活动", "STATIC": "静态",
                  "PRESENCE": "有人驻留", "NIGHT_STATIONARY": "夜间驻留", "MICRO_MOTION": "微动"}
-        metric_table.add_row("源时段分布", " | ".join(
-            f"{names.get(state, state)}: {duration:.1f}s" for state, duration in by_state.items()))
+        nonzero_states = [(state, duration) for state, duration in by_state.items() if duration and duration > 0]
+        if nonzero_states:
+            metric_table.add_row("源时段分布", " | ".join(
+                f"{names.get(state, state)}: {duration:.1f}s" for state, duration in nonzero_states))
     elif dynamic_dur is not None and static_dur is not None and (dynamic_dur + static_dur) > 0:
         total_content = dynamic_dur + static_dur
         dyn_pct = (dynamic_dur / total_content) * 100
         sta_pct = (static_dur / total_content) * 100
         metric_table.add_row(
-            "高光/静态子集分布",
+            "内容分布",
             f"[yellow]高光动态: {dyn_pct:.1f}% ({dynamic_dur:.1f}s)[/] | [dim]静态快进: {sta_pct:.1f}% ({static_dur:.1f}s)[/dim]",
         )
 
-    metric_table.add_row(
-        "总耗时与处理速度",
-        f"[bold yellow]{el_m:02d}分{el_s:02d}秒[/bold yellow] ([bold red]{speedup:.1f}× 实时[/bold red])",
-    )
+    mapping = m_data.get("delivery_mapping", {})
+    clock = mapping.get("clock_validation", {})
+    if mapping.get("status") == "AVAILABLE" and clock.get("method") == "packet_pts":
+        err_ticks = clock.get("max_error_ticks", 0)
+        if err_ticks:
+            label = "实测最大误差" if "tolerance_ticks" in clock else "校验误差上限"
+            metric_table.add_row("时钟校验", f"[yellow]{clock['packets']:,} 包 · {label} {err_ticks:g} tick[/yellow]")
+        else:
+            metric_table.add_row("时钟校验", f"[dim]✔ {clock['packets']:,} 视频包 · 0 tick 误差[/dim]")
 
-    # 伴随资产检查
-    srt_path = output_path.with_suffix(".srt")
-    assets = []
-    if srt_path.exists():
-        assets.append(f"[green]✔ 字幕 ({srt_path.name})[/green]")
-    if meta_path.exists():
-        assets.append(f"[green]✔ 元数据 ({meta_path.name})[/green]")
-    if assets:
-        metric_table.add_row("伴随资产", " | ".join(assets))
+    if "unavailable_source_ranges" in m_data and "skipped_sources" in m_data:
+        gaps = m_data["unavailable_source_ranges"]
+        skipped = m_data["skipped_sources"]
+        if gaps or skipped:
+            missing_s = sum(item["missing_duration_s"] for item in gaps)
+            skipped_s = sum(item.get("nominal_duration_s") or 0 for item in skipped)
+            metric_table.add_row(
+                "源素材缺口",
+                f"[yellow]缺失 {len(gaps)} 段 / {missing_s:.1f} 秒 · 跳过 {len(skipped)} 个文件 / 名义 {skipped_s:.1f} 秒[/yellow]",
+            )
+            for item in gaps:
+                start = datetime.strptime(item["source_start"], "%Y%m%d%H%M%S")
+                left = start + timedelta(seconds=item["missing_start_offset_s"])
+                right = start + timedelta(seconds=item["missing_end_offset_s"])
+                metric_table.add_row("缺失源时段", f"{left:%m-%d %H:%M:%S} – {right:%m-%d %H:%M:%S}")
+            for item in skipped:
+                metric_table.add_row("跳过源时段", f"{item['source_start']} – {item['source_end']}")
 
-    metric_table.add_row(
-        "输出路径",
-        f"{str(output_path)}",
-    )
+    metric_table.add_row("输出路径", f"[dim]{str(output_path)}[/dim]")
 
     # 若有分阶段用时，追加阶段分解表
     renderables: List[Any] = [metric_table]
@@ -317,39 +347,60 @@ def print_summary_card(
     console.print(panel)
 
 
-def print_batch_summary_table(results: List[Dict[str, Any]]) -> None:
-    """输出多任务批处理全局全景汇总看板。"""
-    if not results:
+def print_batch_summary_table(
+    results: List[Dict[str, Any]],
+    *,
+    skipped_completed: int = 0,
+    skipped_date_range: Optional[Tuple[str, str]] = None,
+) -> None:
+    """输出本次实际执行的批处理汇总看板（历史已交付跳过项自动折叠为一行汇总）。"""
+    executed = [r for r in results if r.get("status") != "SKIPPED"]
+    skipped_in_results = [r for r in results if r.get("status") == "SKIPPED"]
+    total_skipped = len(skipped_in_results) + skipped_completed
+
+    if not executed and total_skipped == 0:
         return
 
+    combined_skipped_range = skipped_date_range
+    if combined_skipped_range is None and skipped_in_results:
+        s_dates = sorted({str(r.get("date")) for r in skipped_in_results if r.get("date")})
+        if s_dates:
+            combined_skipped_range = (s_dates[0], s_dates[-1])
+    span_str = _format_date_span(combined_skipped_range)
+
+    if not executed:
+        console.print(
+            f"[cyan]✔ 本次无待处理归档组（已交付跳过 {total_skipped} 组{span_str}；如需重做请使用 --force-render）[/cyan]"
+        )
+        return
+
+    total_files = sum(r.get("total_files", 0) for r in executed)
+    total_in_dur = sum(r.get("input_duration_s", 0.0) for r in executed)
+    total_vlog_dur = sum(r.get("vlog_duration_s", 0.0) for r in executed)
+    total_size_mb = sum(r.get("output_size_mb", 0.0) for r in executed)
+    exec_wall_s = sum(r.get("wall_clock_s", 0.0) for r in executed)
+    avg_speedup = (total_in_dur / exec_wall_s) if exec_wall_s > 0 else 0.0
+    ok_count = sum(1 for r in executed if r.get("status") == "SUCCESS")
+    fail_count = len(executed) - ok_count
+    if total_skipped > 0:
+        footer_parts = [f"{ok_count} 成功", f"{total_skipped} 跳过"]
+        if fail_count > 0:
+            footer_parts.append(f"{fail_count} 失败")
+        status_footer = " · ".join(footer_parts)
+    else:
+        status_footer = f"{ok_count}/{len(executed)} 成功"
+
+    caption = f"另有 {total_skipped} 个历史已交付归档组已跳过{span_str}" if total_skipped > 0 else None
     table = Table(
-        title="[bold blue]📊 HomeVlog 批量浓缩任务全局全景汇总[/bold blue]",
+        title="[bold blue]📊 HomeVlog 本次批处理执行汇总[/bold blue]",
+        caption=caption,
         border_style="bright_blue",
         show_footer=True,
     )
     table.add_column("序号", justify="center", style="dim", footer="总计")
     table.add_column("归档日期", justify="center", style="bold yellow")
     table.add_column("监控机位", justify="center", style="green")
-    table.add_column("切片数", justify="right", style="cyan", footer=str(sum(r.get("total_files", 0) for r in results)))
-
-    total_in_dur = sum(r.get("input_duration_s", 0.0) for r in results)
-    total_vlog_dur = sum(r.get("vlog_duration_s", 0.0) for r in results)
-    total_size_mb = sum(r.get("output_size_mb", 0.0) for r in results)
-    executed = [r for r in results if r.get("status") != "SKIPPED"]
-    exec_in_dur = sum(r.get("input_duration_s", 0.0) for r in executed)
-    exec_wall_s = sum(r.get("wall_clock_s", 0.0) for r in executed)
-    avg_speedup = (exec_in_dur / exec_wall_s) if exec_wall_s > 0 else 0.0
-    ok_count = sum(1 for r in results if r.get("status") == "SUCCESS")
-    skipped_count = sum(1 for r in results if r.get("status") == "SKIPPED")
-    fail_count = len(results) - ok_count - skipped_count
-    if skipped_count > 0:
-        footer_parts = [f"{ok_count} 成功", f"{skipped_count} 跳过"]
-        if fail_count > 0:
-            footer_parts.append(f"{fail_count} 失败")
-        status_footer = " · ".join(footer_parts)
-    else:
-        status_footer = f"{ok_count}/{len(results)} 成功"
-
+    table.add_column("切片数", justify="right", style="cyan", footer=str(total_files))
     table.add_column("原始时长", justify="right", style="yellow", footer=f"{total_in_dur / 3600:.2f}h")
     table.add_column("成片时长", justify="right", style="cyan", footer=f"{total_vlog_dur / 60:.1f}m")
     table.add_column("浓缩比", justify="right", style="bold green", footer=f"{(total_in_dur / max(total_vlog_dur, 0.1)):.1f}×" if total_vlog_dur > 0 else "-")
@@ -358,7 +409,7 @@ def print_batch_summary_table(results: List[Dict[str, Any]]) -> None:
     table.add_column("处理速度", justify="right", style="bold red", footer=f"{avg_speedup:.1f}×" if exec_wall_s > 0 else "-")
     table.add_column("状态", justify="center", footer=status_footer)
 
-    for idx, r in enumerate(results, 1):
+    for idx, r in enumerate(executed, 1):
         d = r.get("date", "-")
         cam = r.get("cam_name", f"Cam {r.get('cam_index', 0)}")
         n_files = str(r.get("total_files", 0))
@@ -368,10 +419,8 @@ def print_batch_summary_table(results: List[Dict[str, Any]]) -> None:
         sz = f"{r.get('output_size_mb', 0.0):.1f} MB"
         w_s = int(r.get("wall_clock_s", 0.0))
         w_str = f"{w_s // 60:02d}:{w_s % 60:02d}"
-        is_skipped = r.get("status") == "SKIPPED"
-        spd = "-" if is_skipped else f"{r.get('speedup_x', 0.0):.1f}×"
-        st = {"SUCCESS": "[bold green]✔ 完成[/bold green]",
-              "SKIPPED": "[cyan]已交付跳过[/cyan]"}.get(r.get("status"), "[bold red]✖ 失败[/bold red]")
+        spd = f"{r.get('speedup_x', 0.0):.1f}×"
+        st = "[bold green]✔ 完成[/bold green]" if r.get("status") == "SUCCESS" else "[bold red]✖ 失败[/bold red]"
 
         table.add_row(str(idx), d, cam, n_files, in_h, v_m, condense, sz, w_str, spd, st)
 
@@ -793,24 +842,31 @@ def print_dry_run_plan(
     renderables: List[Any] = [summary_grid]
     groups = plan.get("groups", [])
     if groups:
-        detail_table = Table(border_style="dim", show_header=True, header_style="bold cyan")
-        detail_table.add_column("日期", justify="center", style="yellow")
-        detail_table.add_column("机位", justify="center", style="green")
-        detail_table.add_column("切片", justify="right", style="cyan")
-        detail_table.add_column("待粗筛/待精析", justify="center")
-        detail_table.add_column("计划动作", justify="left")
-        max_rows = 30
-        for item in groups[:max_rows]:
-            detail_table.add_row(
-                item["date"],
-                item["cam_name"],
-                str(item["total_files"]),
-                f"{item['prescreen_pending']}/{item['analysis_pending']}",
-                action_labels.get(item["action"], item["action"]),
-            )
-        renderables.append(detail_table)
-        if len(groups) > max_rows:
-            renderables.append(Text(f"… 其余 {len(groups) - max_rows} 个组已省略（可加 --json 查看完整计划）", style="dim"))
+        actionable = [item for item in groups if item["action"] != "SKIP_COMPLETED"]
+        skipped_items = [item for item in groups if item["action"] == "SKIP_COMPLETED"]
+        if actionable:
+            detail_table = Table(border_style="dim", show_header=True, header_style="bold cyan")
+            detail_table.add_column("日期", justify="center", style="yellow")
+            detail_table.add_column("机位", justify="center", style="green")
+            detail_table.add_column("切片", justify="right", style="cyan")
+            detail_table.add_column("待粗筛/待精析", justify="center")
+            detail_table.add_column("计划动作", justify="left")
+            max_rows = 30
+            for item in actionable[:max_rows]:
+                detail_table.add_row(
+                    item["date"],
+                    item["cam_name"],
+                    str(item["total_files"]),
+                    f"{item['prescreen_pending']}/{item['analysis_pending']}",
+                    action_labels.get(item["action"], item["action"]),
+                )
+            renderables.append(detail_table)
+            if len(actionable) > max_rows:
+                renderables.append(Text(f"… 其余 {len(actionable) - max_rows} 个待执行组已省略（可加 --json 查看完整计划）", style="dim"))
+        if skipped_items:
+            s_dates = sorted({str(item["date"]) for item in skipped_items})
+            span_str = _format_date_span((s_dates[0], s_dates[-1])) if s_dates else ""
+            renderables.append(Text(f"ℹ 另有 {len(skipped_items)} 个已交付归档组将跳过{span_str}（加 --json 可查看全量明细）", style="dim"))
 
     panel = Panel(
         Group(*renderables),
@@ -843,20 +899,32 @@ def print_scan_results(
     groups: List[Tuple[str, int]],
     camera_display_names: Optional[Dict[int, str]] = None,
     group_stats: Optional[Dict[Tuple[str, int], Dict[str, Any]]] = None,
+    *,
+    recent_days: int = 14,
 ) -> None:
-    """以整洁的表格展示扫描出来的日期与机位组合（兼容轻量与增强统计模式）。"""
+    """以整洁的表格展示扫描出来的日期与机位组合（历史已就绪组超量时自动折叠）。"""
+    has_stats = bool(group_stats)
+    visible_groups = groups
+    hidden_count = 0
+    if has_stats and group_stats and len(groups) > 20:
+        recent = set(sorted({d for d, _ in groups})[-recent_days:])
+        visible_groups = [
+            (d, cam) for d, cam in groups
+            if d in recent or "已就绪" not in str(group_stats.get((d, cam), {}).get("status_tag", ""))
+        ]
+        hidden_count = len(groups) - len(visible_groups)
+
     table = Table(title="[bold cyan]🔍 监控素材归档组扫描结果[/bold cyan]", border_style="dim")
     table.add_column("序号", justify="center", style="dim", width=6)
     table.add_column("归档日期 (Date)", justify="center", style="bold yellow")
     table.add_column("监控机位 (Camera)", justify="center", style="bold green")
 
-    has_stats = bool(group_stats)
     if has_stats:
         table.add_column("切片数量", justify="right", style="cyan")
         table.add_column("素材时长", justify="right", style="yellow")
         table.add_column("处理状态", justify="center", style="magenta")
 
-    for idx, (date, cam) in enumerate(groups, 1):
+    for idx, (date, cam) in enumerate(visible_groups, 1):
         cam_text = camera_display_names.get(cam, f"Cam {cam}") if camera_display_names else f"Cam {cam}"
         if has_stats and group_stats and (date, cam) in group_stats:
             st = group_stats[(date, cam)]
@@ -868,6 +936,11 @@ def print_scan_results(
             table.add_row(str(idx), str(date), cam_text)
 
     console.print(table)
+    if hidden_count > 0:
+        console.print(
+            f"[dim]ℹ 已折叠 {hidden_count} 个更早的已就绪归档组（默认展示待处理及最近 {recent_days} 天）。"
+            "使用 --status --all 可查看全量归档记录。[/dim]"
+        )
 
 
 class PlainProgressTracker:
@@ -1237,8 +1310,15 @@ class PipelineDashboard:
                     self._memory = get_nv_vram_info()
                     self._memory_at = now
                 memory = f"   NVIDIA 0 整卡显存 {self._memory['used_mb']}/{self._memory['total_mb']} MiB" if self._memory else ""
+                sched_labels = {
+                    "NORMAL_DECOUPLED": "独立调度",
+                    "COOPERATIVE_BURST": "协同突发",
+                    "COOPERATIVE_RENDER_COEXIST": "协同共存",
+                    "RENDER_PREEMPTION_YIELD": "渲染让步",
+                }
+                sched_display = sched_labels.get(self.scheduler_state, self.scheduler_state)
                 elements.append(Text(f"粗筛队列 {self.prescreen_queue_size}   精析队列 {self.analysis_queue_size}"
-                                     f"   NV 解码 {self.active_nv_decoders}/{self.max_nv_decoders}   {self.scheduler_state}{memory}", style="dim"))
+                                     f"   NV 解码 {self.active_nv_decoders}/{self.max_nv_decoders}   {sched_display}{memory}", style="dim"))
             if active_lines:
                 shown = active_lines if wide else active_lines[:1]
                 for idx_line, line in enumerate(shown):

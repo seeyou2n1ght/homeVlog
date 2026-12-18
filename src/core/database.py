@@ -998,6 +998,21 @@ class VlogDatabase:
         )
         return row["cnt"] if row else 0
 
+    def get_pending_file_counts_by_group(self) -> dict[tuple[str, int], int]:
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT date, cam_index, COUNT(*) AS cnt FROM file_tasks
+                   WHERE prescreen_status='PENDING'
+                      OR (prescreen_status='SUSPICIOUS' AND analysis_status='PENDING')
+                   GROUP BY date, cam_index"""
+            ).fetchall()
+            return {(str(r["date"]), int(r["cam_index"])): int(r["cnt"]) for r in rows}
+
+    def get_existing_filepaths(self) -> set[str]:
+        with self._lock:
+            rows = self.conn.execute("SELECT filepath FROM file_tasks").fetchall()
+            return {str(r[0]) for r in rows}
+
 
 
     def close(self):

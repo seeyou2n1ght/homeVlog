@@ -2484,6 +2484,7 @@ def execute_date_cam_groups(
         return {
             "total": 0, "ok": 0, "failed": 0, "skipped": 0,
             "remaining": 0, "stopped_reason": None, "summary_items": [],
+            "skipped_date_range": None,
         }
 
     cfg = config if config is not None else load_config()
@@ -2495,28 +2496,97 @@ def execute_date_cam_groups(
     build_summary = summary_item_fn or build_batch_summary_item
     print_banner = banner_fn or print_batch_startup_banner
 
-    if len(groups) > 1 or show_batch_banner_for_single:
-        dates = sorted({d for d, _ in groups})
+    # 预分流历史已交付组，避免对数百个已完成日期重复执行主循环、查询统计与硬件清理。
+    # 若输出目录存在未完结交付备份目录，则退回主循环逐组执行恢复与遗留包校验。
+    skipped_groups: list[tuple[str, int]] = []
+    runnable_groups: list[tuple[str, int]] = []
+    if not force_render and not reanalyze:
+        has_recovery_backups = Path(out_dir).exists() and any(Path(out_dir).glob(".delivery_backup_*"))
+        if not has_recovery_backups:
+            render_tasks = db.get_all_render_tasks()
+            pending_reanalysis = pending_reanalysis_groups(db.conn)
+            for date, cam_index in groups:
+                rt = render_tasks.get((date, cam_index))
+                if rt and rt.get("status") == "COMPLETED" and (date, cam_index) not in pending_reanalysis:
+                    skipped_groups.append((date, cam_index))
+                else:
+                    runnable_groups.append((date, cam_index))
+        else:
+            runnable_groups = list(groups)
+    else:
+        runnable_groups = list(groups)
+
+    skipped_dates = sorted({d for d, _ in skipped_groups})
+    skipped_date_range = (skipped_dates[0], skipped_dates[-1]) if skipped_dates else None
+    if skipped_groups:
+        pending_counts = db.get_pending_file_counts_by_group() if hasattr(db, "get_pending_file_counts_by_group") else {}
+        for d, c in skipped_groups:
+            pending_cnt = pending_counts.get((str(d), int(c)), 0)
+            if pending_cnt:
+                logger.warning(
+                    "%s cam%d 已交付，但有 %d 个待处理素材（可能为新增素材）；"
+                    "本次不自动重做，请使用 --force-render 纳入成片",
+                    d, c, pending_cnt,
+                )
+        span = (
+            f"{skipped_date_range[0]} ~ {skipped_date_range[1]}"
+            if skipped_date_range[0] != skipped_date_range[1]
+            else skipped_date_range[0]
+        )
+        logger.info("已交付跳过 %d 个历史归档组（%s）；重做请使用 --force-render", len(skipped_groups), span)
+
+    total = len(groups)
+    if not runnable_groups:
+        if print_summary_table and skipped_groups:
+            from src.ui import print_batch_summary_table
+            print_batch_summary_table([], skipped_completed=len(skipped_groups), skipped_date_range=skipped_date_range)
+        return {
+            "total": total,
+            "ok": 0,
+            "failed": 0,
+            "skipped": len(skipped_groups),
+            "remaining": 0,
+            "stopped_reason": None,
+            "summary_items": [],
+            "skipped_date_range": skipped_date_range,
+        }
+
+    if len(runnable_groups) > 1 or show_batch_banner_for_single:
+        dates = sorted({d for d, _ in runnable_groups})
         from src.stages.scanner import resolve_camera_ui_name
         cam_names = set()
-        for d, c in groups:
+        for d, c in runnable_groups:
             sample = db.first_source_path(d, c)
             s_dir = str(Path(sample).parent) if sample else ""
             cam_names.add(resolve_camera_ui_name(s_dir, cam_index=c, config=cfg))
-        print_banner(
-            total_groups=len(groups),
-            date_range=(dates[0], dates[-1]),
-            cameras=sorted(cam_names),
-            output_dir=str(out_dir),
-            device_info="CPU（预筛、精析与渲染）" if uses_software_pipeline(cfg) else None,
-            config=cfg,
-        )
+        banner_kwargs: dict = {
+            "total_groups": len(runnable_groups),
+            "date_range": (dates[0], dates[-1]),
+            "cameras": sorted(cam_names),
+            "output_dir": str(out_dir),
+            "device_info": "CPU（预筛、精析与渲染）" if uses_software_pipeline(cfg) else None,
+            "config": cfg,
+        }
+        if skipped_groups:
+            import inspect
+            try:
+                params = inspect.signature(print_banner).parameters
+                accepts_extra = (
+                    "skipped_completed" in params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                )
+            except (TypeError, ValueError):
+                accepts_extra = True
+            if accepts_extra:
+                banner_kwargs["skipped_completed"] = len(skipped_groups)
+                banner_kwargs["skipped_date_range"] = skipped_date_range
+        print_banner(**banner_kwargs)
 
-    ok, failed, skipped = 0, 0, 0
+    ok, failed, skipped = 0, 0, len(skipped_groups)
     stopped_reason: str | None = None
     batch_summary_list: list[dict] = []
-    total = len(groups)
-    for idx, (date, cam_index) in enumerate(groups, 1):
+    runnable_total = len(runnable_groups)
+    for idx, (date, cam_index) in enumerate(runnable_groups, 1):
         already_completed = not force_render and db.is_render_completed(date, cam_index)
         if not already_completed and not check_disk(out_dir):
             stopped_reason = "LOW_DISK_SPACE"
@@ -2534,7 +2604,7 @@ def execute_date_cam_groups(
 
         t0 = time.monotonic()
         success = False
-        batch_progress = f"[{idx}/{total}]" if total > 1 else None
+        batch_progress = f"[{idx}/{runnable_total}]" if runnable_total > 1 else None
         call_kwargs: dict = {
             "skip_render": skip_render,
             "dashboard_enabled": dashboard_enabled,
@@ -2589,9 +2659,23 @@ def execute_date_cam_groups(
         if stopped_reason:
             break
 
-    if print_summary_table and len(groups) > 1:
-        from src.ui import print_batch_summary_table
-        print_batch_summary_table(batch_summary_list)
+    if print_summary_table:
+        executed_items = [item for item in batch_summary_list if item.get("status") != "SKIPPED"]
+        if len(executed_items) > 1 or (not executed_items and skipped > 0):
+            from src.ui import print_batch_summary_table
+            print_batch_summary_table(
+                batch_summary_list,
+                skipped_completed=len(skipped_groups),
+                skipped_date_range=skipped_date_range,
+            )
+        elif len(executed_items) == 1 and skipped > 0:
+            from src.ui import console as ui_console
+            span = (
+                f"（{skipped_date_range[0]} ~ {skipped_date_range[1]}）"
+                if skipped_date_range and skipped_date_range[0] != skipped_date_range[1]
+                else (f"（{skipped_date_range[0]}）" if skipped_date_range else "")
+            )
+            ui_console.print(f"[dim]另有 {skipped} 个历史已交付归档组已跳过{span}[/dim]")
 
     return {
         "total": total,
@@ -2601,27 +2685,37 @@ def execute_date_cam_groups(
         "remaining": total - ok - failed - skipped,
         "stopped_reason": stopped_reason,
         "summary_items": batch_summary_list,
+        "skipped_date_range": skipped_date_range,
     }
 
 
 def run_pipeline(skip_render: bool = False, input_dir: list[str] | None = None, dashboard_enabled: bool = True,
-                 force_render: bool = False, config: dict | None = None) -> dict:
+                 force_render: bool = False, config: dict | None = None, no_scan: bool = False) -> dict:
     FFmpegProcessRegistry.require_cleanups()
     from src.core.utils import cleanup_temp_artifacts
-    logger.info("准备临时工作目录和任务数据库…", extra={"startup_progress": True})
+    logger.info("准备临时工作目录和任务数据库…")
     cleanup_temp_artifacts()
     db = VlogDatabase()
-    logger.info("任务数据库已就绪，正在初始化硬件监控…", extra={"startup_progress": True})
+    logger.info("任务数据库已就绪，正在初始化硬件监控…")
     monitor = get_monitor()
     monitor.start()
     try:
-        scan_result = scan_directory(db, input_dir=input_dir)
-        verified_input_dirs = (
-            ([str(input_dir)] if isinstance(input_dir, str)
-             else [str(p) for p in input_dir] if input_dir is not None
-             else get_input_dirs(config or load_config()))
-            if isinstance(scan_result, ScanResult) else []
-        )
+        if no_scan:
+            logger.info("已指定 --no-scan，跳过输入目录扫描，直接基于任务库执行", extra={"startup_progress": True})
+            configured_dirs = (
+                [str(input_dir)] if isinstance(input_dir, str)
+                else [str(p) for p in input_dir] if input_dir is not None
+                else get_input_dirs(config or load_config())
+            )
+            verified_input_dirs = [d for d in configured_dirs if is_directory_accessible(d)]
+        else:
+            scan_result = scan_directory(db, input_dir=input_dir)
+            verified_input_dirs = (
+                ([str(input_dir)] if isinstance(input_dir, str)
+                 else [str(p) for p in input_dir] if input_dir is not None
+                 else get_input_dirs(config or load_config()))
+                if isinstance(scan_result, ScanResult) else []
+            )
         groups = get_date_cam_groups(db)
         if not groups:
             return {"total": 0, "ok": 0, "failed": 0, "skipped": 0, "remaining": 0, "stopped_reason": None}

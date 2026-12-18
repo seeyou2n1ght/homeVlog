@@ -174,9 +174,11 @@ class Monitor:
     def shutdown(self):
         """Stop polling and release NVML resources."""
         self.stop()
+        nvml = self._nvml
+        self._nvml = None
         try:
-            if self._nvml:
-                self._nvml.nvmlShutdown()
+            if nvml:
+                nvml.nvmlShutdown()
         except Exception:
             pass
 

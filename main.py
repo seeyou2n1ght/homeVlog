@@ -8,7 +8,8 @@ Usage:
   uv run python main.py --date 2026-03-20     # 处理指定日期 (支持 20260320 或 2026-03-20)
   uv run python main.py --date-range 20260320..20260324 # 批量处理日期范围
   uv run python main.py --days 3 --cam baby_room        # 按最近天数与机位别名处理
-  uv run python main.py --failed              # 仅重跑失败的日期机位组
+  uv run python main.py --failed [--no-scan]  # 仅重跑失败的日期机位组（可跳过启动扫描）
+  uv run python main.py --no-scan             # 跳过目录扫描，直接基于任务库已有记录执行
   uv run python main.py --no-render           # 仅执行预筛选与 AI 精析，跳过渲染
   uv run python main.py --dry-run [--json]    # 只读规划预览模式，不写入数据库也不转码
   uv run python main.py --exclude PATH        # 将损坏原片标记为 SKIPPED_EXCLUDED
@@ -29,7 +30,8 @@ except Exception:
     pass
 
 if __name__ == "__main__":
-    if "--json" not in sys.argv:
+    _quiet_boot_flags = {"--json", "--status", "--doctor", "--dry-run", "-h", "--help"}
+    if not any(flag in sys.argv for flag in _quiet_boot_flags):
         print("HomeVlog 正在加载配置和运行环境…", flush=True)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -53,7 +55,13 @@ from src.pipeline import (
 from src.hardware.ffmpeg import FFmpegProcessRegistry, MediaTerminationUnconfirmed
 from src.stages.companion import build_batch_summary_item
 from src.core.database import VlogDatabase
-from src.stages.scanner import ScanResult, scan_directory, get_date_cam_groups, resolve_camera_ui_name
+from src.stages.scanner import (
+    ScanResult,
+    filter_input_dirs_for_camera,
+    get_date_cam_groups,
+    resolve_camera_ui_name,
+    scan_directory,
+)
 from src.ui import (
     build_arg_parser,
     resolve_cli_dates,
@@ -97,6 +105,8 @@ def _validate_cli_combinations(parser, args) -> None:
         parser.error(f"参数冲突：--dry-run 不能与 {standalone_modes[0]} 同时使用（--dry-run 仅用于预览流水线执行计划）")
     if args.reanalyze and any((args.doctor, args.status, args.exclude, args.migrate_root, args.scan)):
         parser.error(f"参数冲突：--reanalyze 不能与 {standalone_modes[0]} 同时使用")
+    if args.no_scan and args.scan:
+        parser.error("参数冲突：--no-scan 不能与 --scan 同时使用")
     if args.clean_temp and any((args.status, args.exclude, args.migrate_root)):
         conflict = next(f for f in standalone_modes if f in ("--status", "--exclude", "--migrate-root"))
         parser.error(f"参数冲突：--clean-temp 不能与 {conflict} 同时使用")
@@ -134,6 +144,7 @@ def main():
     has_run_intent = bool(
         args.date or args.date_range or args.days is not None or args.scan
         or args.status or args.reanalyze or args.failed or args.force_render
+        or args.no_scan
     )
     is_read_only = bool(args.doctor or args.status or args.dry_run)
 
@@ -157,16 +168,16 @@ def main():
         config.setdefault("recovery", {})["skip_corrupt"] = True
     log_path = next((h.baseFilename for h in logger.handlers
                      if getattr(h, "homevlog_role", None) == "run"), "logs/runs")
-    if not args.as_json:
-        console.print(f"HomeVlog 已初始化，运行日志: {log_path}", markup=False)
+    if not args.as_json and not is_read_only:
+        from rich.text import Text
+        console.print(Text(f"运行日志: {log_path}", style="dim"))
 
     # 1. 独立系统与硬件就绪体检 (--doctor)
     if args.doctor:
-        doctor_ok = (
-            print_doctor_report(console, as_json=True)
-            if args.as_json
-            else print_doctor_report(console)
-        )
+        doctor_kwargs: dict = {"as_json": True} if args.as_json else {}
+        if args.input_dir:
+            doctor_kwargs["input_dirs"] = args.input_dir
+        doctor_ok = print_doctor_report(console, **doctor_kwargs)
         if not doctor_ok:
             sys.exit(1)
         return
@@ -271,7 +282,8 @@ def main():
         # 7. 纯扫描模式 (--scan)
         if args.scan:
             with VlogDatabase() as db:
-                scan_res = scan_directory(db, input_dir=input_dirs)
+                scan_dirs = filter_input_dirs_for_camera(input_dirs, args.cam, db=db, config=config)
+                scan_res = scan_directory(db, input_dir=scan_dirs, dates=date_filter)
                 target_cam = _resolve_cam_or_exit(args.cam, db, config)
                 groups = get_date_cam_groups(db, dates=date_filter, cam_index=target_cam)
                 if groups:
@@ -328,8 +340,13 @@ def main():
             db = VlogDatabase()
             monitor = None
             try:
-                scan_result = scan_directory(db, input_dir=input_dirs)
-                verified_input_dirs = list(input_dirs) if isinstance(scan_result, ScanResult) else []
+                if args.no_scan:
+                    logger.info("已指定 --no-scan，跳过输入目录扫描，直接基于任务库执行", extra={"startup_progress": True})
+                    verified_input_dirs = []
+                else:
+                    scan_dirs = filter_input_dirs_for_camera(input_dirs, args.cam, db=db, config=config)
+                    scan_result = scan_directory(db, input_dir=scan_dirs, dates=date_filter)
+                    verified_input_dirs = list(scan_dirs) if isinstance(scan_result, ScanResult) else []
                 target_cam = _resolve_cam_or_exit(args.cam, db, config)
                 active_groups = get_date_cam_groups(db, dates=date_filter, cam_index=target_cam)
                 if args.failed:
@@ -374,16 +391,36 @@ def main():
                     print_summary_table=False,
                 )
 
-                logging.shutdown()
-
                 summary_items = outcome["summary_items"]
-                if len(active_groups) > 1:
-                    print_batch_summary_table(summary_items)
-                elif summary_items:
-                    res_item = summary_items[0]
+                skipped_count = outcome["skipped"]
+                skipped_in_items = sum(1 for item in summary_items if item.get("status") == "SKIPPED")
+                pre_skipped_count = max(0, skipped_count - skipped_in_items)
+                skipped_range = outcome.get("skipped_date_range")
+                executed_items = [item for item in summary_items if item.get("status") != "SKIPPED"]
+                if len(executed_items) > 1:
+                    print_batch_summary_table(
+                        summary_items,
+                        skipped_completed=pre_skipped_count,
+                        skipped_date_range=skipped_range,
+                    )
+                elif len(executed_items) == 1:
+                    res_item = executed_items[0]
                     status_color = "red" if res_item["status"] == "FAILED" else "green"
                     status_label = {"SUCCESS": "✔ 处理完成", "SKIPPED": "已交付跳过"}.get(res_item["status"], "✘ 处理失败")
                     console.print(f"[bold {status_color}]{status_label}: {res_item['date']} ({res_item['cam_name']})[/bold {status_color}]")
+                    if skipped_count > 0:
+                        span = (
+                            f"（{skipped_range[0]} ~ {skipped_range[1]}）"
+                            if skipped_range and skipped_range[0] != skipped_range[1]
+                            else (f"（{skipped_range[0]}）" if skipped_range else "")
+                        )
+                        console.print(f"[dim]另有 {skipped_count} 个历史已交付归档组已跳过{span}[/dim]")
+                elif skipped_count > 0:
+                    print_batch_summary_table(
+                        summary_items,
+                        skipped_completed=pre_skipped_count,
+                        skipped_date_range=skipped_range,
+                    )
                 if outcome["stopped_reason"]:
                     console.print(f"[yellow]流水线提前停止: {outcome['stopped_reason']}，未处理={outcome['remaining']}[/yellow]")
                 if outcome["failed"] or outcome["stopped_reason"]:
@@ -392,11 +429,12 @@ def main():
                 if monitor is not None:
                     monitor.shutdown()
                 db.close()
+                logging.shutdown()
             return
 
         # 11. 全量常规批处理 (run_pipeline)
         result = run_pipeline(skip_render=skip_render, input_dir=input_dirs, dashboard_enabled=dashboard_enabled,
-                              force_render=args.force_render, config=config)
+                              force_render=args.force_render, config=config, no_scan=args.no_scan)
         console.print(f"[bold cyan]流水线总览:[/] 处理组合总数={result['total']}, 成功={result['ok']}, 失败={result['failed']}, 已交付跳过={result.get('skipped', 0)}, 未处理={result.get('remaining', 0)}")
         if result.get("stopped_reason"):
             console.print(f"[yellow]流水线提前停止: {result['stopped_reason']}[/yellow]")

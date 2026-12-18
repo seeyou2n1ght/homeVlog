@@ -1179,3 +1179,77 @@ def test_reanalysis_preserves_manual_exclusion_and_reason(isolated_db):
     assert excluded["prescreen_status"] == excluded["analysis_status"] == "SKIPPED_EXCLUDED"
     assert excluded["error_msg"] == "damaged media"
     assert db.get_file_task("retry.mp4")["prescreen_status"] == "PENDING"
+
+
+def test_scan_directory_date_filter_and_known_paths_skip_stat(tmp_path, monkeypatch):
+    from contextlib import closing, nullcontext
+    from types import SimpleNamespace
+    from src.stages import scanner
+
+    d1 = "00_20261217080000_20261217080500.mp4"
+    d2 = "00_20261218080000_20261218080500.mp4"
+    for name in (d1, d2):
+        (tmp_path / name).write_bytes(b"clip")
+
+    monkeypatch.setattr(scanner, "load_config", lambda: {"recovery": {"skip_today": False, "scanner_freeze_minutes": 0}})
+    with closing(VlogDatabase(tmp_path / "filter.db")) as db:
+        # 显式指定 dates 时仅入库目标日期
+        res = scanner.scan_directory(db, str(tmp_path), dates=["20261218"])
+        assert res == scanner.ScanResult(added=1, skipped=1, frozen_pending=0)
+        assert get_date_cam_groups(db) == [("20261218", 0)]
+
+        # 重复扫描已入库文件时，即便开启 freeze_minutes，也不会对已知文件调用 entry.stat()
+        stat_calls: list[str] = []
+
+        def fake_entries():
+            for name in (d1, d2):
+                p = tmp_path / name
+                real_stat = p.stat()
+                def _stat(n=name, st=real_stat):
+                    stat_calls.append(n)
+                    return st
+                yield SimpleNamespace(name=name, path=str(p), is_file=lambda: True, stat=_stat)
+
+        monkeypatch.setattr(scanner, "load_config", lambda: {"recovery": {"skip_today": False, "scanner_freeze_minutes": 10}})
+        with monkeypatch.context() as ctx:
+            ctx.setattr(scanner.os, "scandir", lambda _: nullcontext(fake_entries()))
+            res2 = scanner.scan_directory(db, str(tmp_path), dates=["20261218"])
+        assert res2 == scanner.ScanResult(added=0, skipped=2, frozen_pending=0)
+        assert stat_calls == []
+
+
+def test_filter_input_dirs_for_camera(tmp_path):
+    from contextlib import closing
+    from src.stages.scanner import filter_input_dirs_for_camera
+
+    dir_baby = str(tmp_path / "XiaomiCamera_01_B888805AA3CD")
+    dir_living = str(tmp_path / "XiaomiCamera_00_B888806BD537")
+    dirs = [dir_baby, dir_living]
+    cfg = {
+        "cameras": {
+            "B888805AA3CD": {"alias": "baby_room", "profile": "baby_room"},
+            "B888806BD537": {"alias": "living_room", "profile": "living_room"},
+        }
+    }
+    assert filter_input_dirs_for_camera(dirs, "baby_room", config=cfg) == [dir_baby]
+    assert filter_input_dirs_for_camera(dirs, "B888806BD537", config=cfg) == [dir_living]
+    assert filter_input_dirs_for_camera(dirs, "unknown_cam", config=cfg) == dirs
+
+    with closing(VlogDatabase(tmp_path / "cam_filter.db")) as db:
+        db.add_file_task(f"{dir_baby}/00_20261218080000_20261218080500.mp4", 0, "20261218", "20261218080000", "20261218080500", 300)
+        db.add_file_task(f"{dir_living}/00_20261218080000_20261218080500.mp4", 0, "20261218", "20261218080000", "20261218080500", 300)
+        row = db.conn.execute("SELECT cam_index FROM camera_registry WHERE camera_id LIKE 'B888806BD537%'").fetchone()
+        assert row is not None
+        assert filter_input_dirs_for_camera(dirs, int(row["cam_index"]), db=db, config=cfg) == [dir_living]
+
+    # 非 MAC 本地目录机位按索引收窄 + 非法日历日期文件名返回 None 不中止扫描
+    local_a = str(tmp_path / "FrontDoor")
+    local_b = str(tmp_path / "BackYard")
+    with closing(VlogDatabase(tmp_path / "local_cam.db")) as db:
+        db.add_file_task(f"{local_a}/00_20261218080000_20261218080500.mp4", 0, "20261218", "20261218080000", "20261218080500", 300)
+        db.add_file_task(f"{local_b}/00_20261218080000_20261218080500.mp4", 0, "20261218", "20261218080000", "20261218080500", 300)
+        row_b = db.conn.execute("SELECT cam_index FROM camera_registry WHERE camera_id LIKE '%backyard%'").fetchone()
+        assert row_b is not None
+        assert filter_input_dirs_for_camera([local_a, local_b], int(row_b["cam_index"]), db=db, config={}) == [local_b]
+
+    assert parse_filename("00_20269999000000_20269999001000.mp4") is None

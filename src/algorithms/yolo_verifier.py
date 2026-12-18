@@ -327,13 +327,14 @@ class YoloVerifier:
                 if is_stationary_human:
                     cfg = getattr(self, "config", None) or {}
                     pres_cfg = cfg.get("presence", {})
-                    is_seg_night = is_night_hour(seg.start_time, pres_cfg.get("night_hours", [23, 7]))
-                    if is_seg_night and pres_cfg.get("night_stationary_enabled", True):
-                        seg.state = "NIGHT_STATIONARY"
-                    else:
-                        seg.state = "PRESENCE"
-                    seg.needs_review = False
-                    seg.review_reason = "STATIONARY_PRESENCE: YOLO主体静止"
+                    if pres_cfg.get("enabled", True):
+                        is_seg_night = is_night_hour(seg.start_time, pres_cfg.get("night_hours", [23, 7]))
+                        if is_seg_night and pres_cfg.get("night_stationary_enabled", True):
+                            seg.state = "NIGHT_STATIONARY"
+                        else:
+                            seg.state = "PRESENCE"
+                        seg.needs_review = False
+                        seg.review_reason = "STATIONARY_PRESENCE: YOLO主体静止"
                 elif confidences[i] < 0.28:
                     seg.needs_review = True
                     seg.review_reason = "BORDERLINE_CONFIDENCE"
@@ -355,9 +356,8 @@ class YoloVerifier:
                     micro_thresh = max(8.0, float(cfg["detection"]["min_motion_threshold"]) * 4.0)
                 else:
                     micro_thresh = 16.0
-                # 若差分能量显著 (>= micro_thresh)，表明存在真实的物理运动 (如夜间睡眠翻身、遮挡动作)，
-                # 严禁将其作为纯静态抽帧丢弃！保全为 MICRO_MOTION 事件状态，防漏检
-                if seg.max_energy >= micro_thresh:
+                # 若差分能量显著 (>= micro_thresh) 且启用微动保全，保全为 MICRO_MOTION 防漏检
+                if micro_cfg.get("enabled", True) and seg.max_energy >= micro_thresh:
                     seg.state = "MICRO_MOTION"
                     seg.needs_review = True
                     seg.review_reason = f"YOLO_NEGATIVE_ENERGY_HIGH: 显著运动未识别目标(energy={seg.max_energy:.1f})"

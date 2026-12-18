@@ -1,122 +1,43 @@
-# HomeVlog
+# HomeVlog Agent Guide
 
-HomeVlog processes long-duration surveillance and home video into condensed daily Vlogs.
+Global invariants and context routing for HomeVlog (local-first surveillance & home video condensation pipeline). Keep this file under 80 lines; load linked docs only when triggered.
 
-When making engineering trade-offs, prioritize:
+## Trade-off Priority
+1. Final timeline correctness
+2. Recoverability and resumability (tolerate NAS instability, damaged media, seek failures, interruptions)
+3. Bounded hardware and I/O usage
+4. End-to-end pipeline makespan (distinguish wall-clock from aggregate worker time)
+5. Implementation simplicity
 
-1. final timeline correctness;
-2. recoverability and resumability;
-3. bounded hardware and I/O usage;
-4. end-to-end pipeline makespan;
-5. implementation simplicity.
+## Core Invariants
+- **Deterministic timeline & condensation**: Rendering, subtitles, source-time mapping, and display durations `MUST` derive from `timeline.compute_display_plans()`. Condensation is 100% deterministic algorithmic (manual review overrides and active-learning loops are retired).
+- **Single-pass & in-memory**: Reuse decoded data across consumers; keep intermediate candidate frames in memory instead of stage-to-stage temporary image files.
+- **Fault-tolerant & transactional delivery**: Isolated failures follow `diagnose → record → safely degrade/skip → continue` only when timeline, batch, and delivery integrity remain intact. Rendered batches are transactional and resumable; incomplete output `MUST NOT` look complete.
+- **Managed concurrency & FFmpeg lifecycle**: All hardware/I/O concurrency `MUST` go through the existing scheduler abstractions. Long-running FFmpeg subprocesses `MUST` participate in the repository process lifecycle and terminate cleanly.
+- **Safety & environment boundaries**: Use `uv` and preserve the locked CUDA-enabled PyTorch environment (never downgrade to CPU-only unless explicitly asked). Never upload family videos to the cloud. Preserve unrelated user changes; inspect diffs before editing and diagnose ambiguous Git state before destructive operations.
 
-The system is expected to tolerate NAS instability, damaged media, seek failures, interrupted execution, and heterogeneous hardware.
+## Verification (Single Source of Truth)
+- Lint & syntax: `uv run ruff check main.py src scripts tests` and `uv run python -m compileall -q main.py src scripts tests`
+- Tests: run affected subsystem tests first, then `uv run python -m pytest tests/ -q --durations=10` (set `$env:HOMEVLOG_HARDWARE_TESTS = '1'` on capable hosts for hardware smoke)
+- Identify the verification path before editing code; verify no existing abstraction already covers a new responsibility.
 
-These constraints apply across the repository unless explicitly replaced by a recorded architecture decision.
+## Load On Demand
+Hooks inject relevant context automatically; on a new checkout run `python scripts/install_agent_context.py --host codex` (or `agy` / `claude`). When no injection is visible, load only what applies:
+- Current milestone state or non-trivial work -> `docs/PROGRESS.md`
+- Scanner / lazy metadata -> `docs/ARCHITECTURE.md` (Metadata Contract)
+- Configuration changes -> `docs/ARCHITECTURE.md` (Configuration Contract)
+- Analysis, hardware scheduling, FFmpeg, timeline, rendering, or persistence -> matching section in `docs/ARCHITECTURE.md` + applicable ADRs in `docs/DECISIONS.md`
+- Verification, behavioral fixtures, or hardware limits -> `docs/TESTING.md`
+- Performance claims or baselines -> `docs/BENCHMARK.md`
+- User CLI usage, defaults, or troubleshooting -> `README.md`
 
-### Single-Pass Analysis
-
-Avoid independent full decode pipelines for consumers that can reuse existing decoded data.
-
-### In-Memory Intermediate Frames
-
-Intermediate candidate frames should remain in memory whenever practical.
-
-Do not introduce large numbers of temporary image files as stage-to-stage transport.
-
-### Fault-Tolerant Processing
-
-Isolated media or processing failures should normally:
-
-```text
-diagnose → record → safely degrade/skip → continue
-```
-
-Do not silently continue when timeline correctness, batch integrity, or final output integrity may be affected.
-
-### Deterministic Timeline
-
-Rendering, subtitles, source-time mapping, and display duration must derive from the shared timeline model.
-
-`timeline.compute_display_plans()` is the authoritative display-plan entry point.
-
-### Controlled Hardware Concurrency
-
-Hardware resources must be managed through the existing scheduler abstractions.
-
-Do not introduce independent concurrency control that bypasses the scheduler.
-
-### Managed FFmpeg Lifecycle
-
-Long-running FFmpeg subprocesses must participate in the repository process lifecycle and be cleanly terminable.
-
-### Resumable Rendering
-
-Rendered batches are transactional work units.
-
-Incomplete output must never be indistinguishable from valid completed output.
-
-### Deterministic Algorithmic Condensation
-
-The final timeline is 100% derived from deterministic algorithmic classification, sensor metrics (motion energy, VAD, YOLO confidence), and configured condensation rules.
-
-Manual review overrides and active-learning feedback loops are retired.
-
-### Performance
-
-Optimize for end-to-end pipeline makespan rather than maximizing utilization of an individual worker or device.
-
-Distinguish wall-clock time from aggregate worker time when evaluating performance.
-
-## Scope and environment
-
-Avoid:
-- unrelated refactors during feature or bug-fix work;
-- opportunistic cleanup outside the affected subsystem;
-- bypassing scheduler, timeline, configuration, persistence, or lifecycle abstractions for local convenience.
-
-Preserve unrelated user modifications.
-
-Use `uv` for the project environment and dependency execution.
-
-Do not replace the configured CUDA-enabled PyTorch environment with a CPU-only build unless explicitly required.
-
-Do not discard, overwrite, reset, stash, or revert unrelated user work.
-
-If repository state is ambiguous, preserve the current state and diagnose before destructive Git operations.
-
-Agent transcripts or tool history may be used as recovery evidence, but they are not a substitute for Git-tracked project state.
-
-## Context routes
-
-Repository documentation is authoritative for persistent project knowledge. Hooks inject relevant guidance for supported tool calls; when no injection is visible, use these routes. Do not load the entire architecture or decision history by default.
-
-| Task | Context |
-| --- | --- |
-| Non-trivial project work or current state | `docs/PROGRESS.md` |
-| Scanner or lazy metadata | `docs/ARCHITECTURE.md`: Metadata Contract; Agent guidance: metadata changes |
-| Configuration | `docs/ARCHITECTURE.md`: Configuration Contract; Agent guidance: configuration changes |
-| Analysis/prescreen, hardware scheduling, FFmpeg, timeline, rendering or persistence | Matching subsystem sections in `docs/ARCHITECTURE.md`; applicable dated ADRs in `docs/DECISIONS.md` |
-| Verification or writing tests | `docs/TESTING.md` (commands, behavioral evidence, fixtures and hardware limitations) |
-| Performance claim | `docs/BENCHMARK.md` (workload, machine and baseline); architecture Performance Measurement Contract |
-| Structural or cross-module change | `docs/ARCHITECTURE.md`: Architectural Change Boundary; Agent guidance: ADR boundaries; applicable ADRs |
-| Editing project documentation | `docs/ARCHITECTURE.md`: Agent guidance: documentation maintenance |
-
-Do not create dated one-off benchmark documents unless explicitly required.
-Do not duplicate detailed implementation rules here unless they apply broadly across multiple subsystems.
-
-On a new checkout, install local routing with `python scripts/install_agent_context.py --host codex` (or `agy` / `claude`). Review the Codex hook in the client.
+## Doc Sync Triggers
+- Changed CLI flags, defaults, setup/recovery steps, or product boundaries -> update `README.md`
+- Changed subsystem architecture, data contracts, or schemas -> update `docs/ARCHITECTURE.md`
+- Made a durable architectural trade-off -> append an ADR to `docs/DECISIONS.md`
+- Changed current milestone status or open unverified gaps -> update `docs/PROGRESS.md`
+- Changed performance baselines or measurement conditions -> update `docs/BENCHMARK.md`
+- Do not create dated one-off benchmark docs or update docs merely to record routine work.
 
 ## Completion
-
-Affected behavior has relevant verification evidence; no known regression or incomplete intermediate state is left unreported. Report checks, failures and verification gaps. Current state belongs in `docs/PROGRESS.md`, changed architecture in `docs/ARCHITECTURE.md`, durable decisions in `docs/DECISIONS.md`, and changed performance evidence in `docs/BENCHMARK.md`.
-
-Do not update documentation merely to record that routine work occurred.
-Persist information that a future agent would otherwise have to rediscover.
-Recurring harness issues may be proposed; changes remain within the authorized scope.
-
-Identify the verification path before changing code.
-
-Before introducing a new abstraction or repository structure, verify that the same responsibility is not already implemented elsewhere.
-
-Before modifying or reverting a file with existing changes, inspect the current diff.
+A task is complete only when affected behavior has relevant verification passing with current output and zero regressions. Report checks run, failures, and unverified gaps truthfully.
